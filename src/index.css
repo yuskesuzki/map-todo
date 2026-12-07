@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+  }
+}
+
+.prefecture-shape {
+  transition: fill 0.16s ease, opacity 0.16s ease, filter 0.16s ease;
+}

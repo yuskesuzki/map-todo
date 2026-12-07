@@ -1,0 +1,778 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createApp } from '../server/app.ts';
+import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
+import {
+  blendHexWithWhite,
+  getAreaFillIntensity,
+  getContrastingTextColor,
+  PRESET_COLORS,
+} from '../src/shared/colors.ts';
+import type { ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
+import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
+
+describe('Map Todo API & per-project SQLite persistence', () => {
+  let tempDir: string;
+  let app: ReturnType<typeof createApp>;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'map-todo-test-'));
+    app = createApp(tempDir);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('creates Japan project with targetCount, updates target, supports manual & ToDo completion and custom colors', async () => {
+    // 1. Create Japan project with targetCount = 2
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '全国支店チェック',
+        description: '47都道府県の確認',
+        color: '#3b82f6',
+        mapType: 'japan',
+        targetCount: 2,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdBody = (await createRes.json()) as { project: ProjectDetail };
+    const project = createdBody.project;
+
+    expect(project.name).toBe('全国支店チェック');
+    expect(project.color).toBe('#3b82f6');
+    expect(project.mapType).toBe('japan');
+    expect(project.totalCount).toBe(47);
+    expect(project.targetCount).toBe(2);
+    expect(project.completedCount).toBe(0);
+    expect(project.uncheckedCount).toBe(47);
+    expect(project.isTargetAchieved).toBe(false);
+
+    const dbFile = path.join(tempDir, `${project.id}.sqlite`);
+    expect(fs.existsSync(dbFile)).toBe(true);
+
+    // 2. Manual completion for prefecture 13 (Tokyo) with custom color
+    const putTokyoRes = await app.request(`/api/projects/${project.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T16:40',
+        memo: '東京本社の確認完了',
+        color: '#f59e0b',
+        manualCompleted: true,
+        todos: [],
+      }),
+    });
+    expect(putTokyoRes.status).toBe(200);
+    const afterTokyo = ((await putTokyoRes.json()) as { project: ProjectDetail }).project;
+    expect(afterTokyo.completedCount).toBe(1);
+    expect(afterTokyo.uncheckedCount).toBe(46);
+    expect(afterTokyo.isTargetAchieved).toBe(false);
+    expect(afterTokyo.records['13']).toEqual({
+      areaCode: '13',
+      areaName: '東京都',
+      isCompleted: true,
+      manualCompleted: true,
+      color: '#f59e0b',
+      updatedAt: '2026-12-06T16:40',
+      memo: '東京本社の確認完了',
+      todos: [],
+    });
+
+    // 3. Partial ToDo completion for prefecture 14 (Kanagawa) using municipality presets
+    const kanagawaCities = JAPAN_MUNICIPALITIES_BY_PREF['14'];
+    expect(kanagawaCities.length).toBeGreaterThan(10);
+    expect(kanagawaCities).toContain('横浜市');
+    expect(kanagawaCities).toContain('鎌倉市');
+
+    const partialRes = await app.request(`/api/projects/${project.id}/areas/14`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T17:00',
+        memo: '横浜だけ完了',
+        color: null,
+        manualCompleted: false,
+        todos: [
+          { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+          { id: 't2', title: '鎌倉市', completed: false },
+        ],
+      }),
+    });
+    expect(partialRes.status).toBe(200);
+    const afterPartial = ((await partialRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPartial.completedCount).toBe(1); // Only Tokyo is completed
+    expect(afterPartial.uncheckedCount).toBe(46);
+    expect(afterPartial.isTargetAchieved).toBe(false);
+    expect(afterPartial.records['14'].isCompleted).toBe(false);
+    expect(afterPartial.records['14'].todos).toEqual([
+      { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+      { id: 't2', title: '鎌倉市', completed: false, memo: '' },
+    ]);
+
+    // 4. Complete remaining ToDo for Kanagawa -> reaches targetCount (2)
+    const completeTodoRes = await app.request(`/api/projects/${project.id}/areas/14`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T17:15',
+        memo: '全市チェック完了',
+        color: null,
+        manualCompleted: false,
+        todos: [
+          { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+          { id: 't2', title: '鎌倉市', completed: true, memo: '小町通り確認済み' },
+        ],
+      }),
+    });
+    expect(completeTodoRes.status).toBe(200);
+    const afterKanagawaDone = (
+      (await completeTodoRes.json()) as { project: ProjectDetail }
+    ).project;
+    expect(afterKanagawaDone.completedCount).toBe(2);
+    expect(afterKanagawaDone.uncheckedCount).toBe(45);
+    expect(afterKanagawaDone.isTargetAchieved).toBe(true);
+    expect(afterKanagawaDone.records['14'].isCompleted).toBe(true);
+    expect(afterKanagawaDone.records['14'].color).toBeNull();
+    expect(afterKanagawaDone.records['14'].todos[1].memo).toBe('小町通り確認済み');
+
+    // 5. Update targetCount via PATCH /api/projects/:id to 5 -> no longer achieved
+    const patchRes = await app.request(`/api/projects/${project.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetCount: 5 }),
+    });
+    expect(patchRes.status).toBe(200);
+    const afterPatch = ((await patchRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPatch.targetCount).toBe(5);
+    expect(afterPatch.isTargetAchieved).toBe(false);
+
+    // 6. Uncheck one ToDo in Kanagawa -> Kanagawa reverts to incomplete
+    const uncheckRes = await app.request(`/api/projects/${project.id}/areas/14`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T17:20',
+        memo: '再確認中',
+        color: null,
+        manualCompleted: false,
+        todos: [
+          { id: 't1', title: '横浜市', completed: true },
+          { id: 't2', title: '鎌倉市', completed: false },
+        ],
+      }),
+    });
+    expect(uncheckRes.status).toBe(200);
+    const afterUncheck = ((await uncheckRes.json()) as { project: ProjectDetail }).project;
+    expect(afterUncheck.completedCount).toBe(1);
+    expect(afterUncheck.records['14'].isCompleted).toBe(false);
+
+    // 7. Legacy /prefectures/:code DELETE resets Tokyo progress while preserving its custom color
+    const resetRes = await app.request(`/api/projects/${project.id}/prefectures/13`, {
+      method: 'DELETE',
+    });
+    expect(resetRes.status).toBe(200);
+    const afterReset = ((await resetRes.json()) as { project: ProjectDetail }).project;
+    expect(afterReset.completedCount).toBe(0);
+    expect(afterReset.records['13']).toEqual({
+      areaCode: '13',
+      areaName: '東京都',
+      isCompleted: false,
+      manualCompleted: false,
+      color: '#f59e0b',
+      updatedAt: '',
+      memo: '',
+      todos: [],
+    });
+
+    // 8. List projects reports targetCount & counts
+    const listRes = await app.request('/api/projects');
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { projects: ProjectSummary[] };
+    expect(listBody.projects).toHaveLength(1);
+    expect(listBody.projects[0].targetCount).toBe(5);
+    expect(listBody.projects[0].completedCount).toBe(0);
+
+    // 9. Delete project deletes the .sqlite file
+    const delRes = await app.request(`/api/projects/${project.id}`, {
+      method: 'DELETE',
+    });
+    expect(delRes.status).toBe(200);
+    expect(fs.existsSync(dbFile)).toBe(false);
+  });
+
+  it('creates World map project, persists country records and ToDos, and rejects invalid area codes', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '世界一周計画',
+        mapType: 'world',
+        targetCount: 10,
+        color: '#8b5cf6',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const project = ((await createRes.json()) as { project: ProjectDetail }).project;
+    expect(project.mapType).toBe('world');
+    expect(project.totalCount).toBe(TOTAL_WORLD_COUNTRIES);
+    expect(project.totalCount).toBe(197);
+    expect(project.targetCount).toBe(10);
+    expect(project.uncheckedCount).toBe(197);
+
+    // Save JPN, FRA, VAT
+    for (const code of ['JPN', 'FRA', 'VAT']) {
+      const res = await app.request(`/api/projects/${project.id}/areas/${code}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          updatedAt: '2026-12-06T18:00',
+          memo: `${code} visited`,
+          color: code === 'FRA' ? '#f43f5e' : null,
+          manualCompleted: true,
+          todos:
+            code === 'JPN'
+              ? [{ title: '富士山', completed: true }]
+              : [],
+        }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    const detailRes = await app.request(`/api/projects/${project.id}`);
+    expect(detailRes.status).toBe(200);
+    const detail = ((await detailRes.json()) as { project: ProjectDetail }).project;
+    expect(detail.completedCount).toBe(3);
+    expect(detail.uncheckedCount).toBe(194);
+    expect(detail.records['FRA'].color).toBe('#f43f5e');
+    expect(detail.records['JPN'].todos[0].title).toBe('富士山');
+
+    // Prefecture numeric code '13' is invalid for world map
+    const invalidForWorld = await app.request(`/api/projects/${project.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T18:00',
+        memo: '',
+      }),
+    });
+    expect(invalidForWorld.status).toBe(400);
+  });
+
+  it('automatically migrates legacy sqlite files on read', async () => {
+    const legacyId = 'legacy-project-123';
+    const legacyPath = path.join(tempDir, `${legacyId}.sqlite`);
+    const db = new DatabaseSync(legacyPath);
+    try {
+      db.exec(`
+        CREATE TABLE project_meta (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          color TEXT NOT NULL DEFAULT '#10b981',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE prefecture_records (
+          pref_code INTEGER PRIMARY KEY CHECK (pref_code BETWEEN 1 AND 47),
+          pref_name TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          memo TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO project_meta (id, name, description, color, created_at, updated_at)
+        VALUES ('${legacyId}', '旧プロジェクト', '移行テスト', '#f43f5e', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+        INSERT INTO prefecture_records (pref_code, pref_name, updated_at, memo)
+        VALUES (13, '東京都', '2026-12-02T12:00', 'レガシーメモ');
+      `);
+    } finally {
+      db.close();
+    }
+
+    const listRes = await app.request('/api/projects');
+    expect(listRes.status).toBe(200);
+    const list = ((await listRes.json()) as { projects: ProjectSummary[] }).projects;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      id: legacyId,
+      name: '旧プロジェクト',
+      mapType: 'japan',
+      totalCount: 47,
+      targetCount: 47,
+      completedCount: 1,
+      uncheckedCount: 46,
+      isTargetAchieved: false,
+    });
+
+    const getRes = await app.request(`/api/projects/${legacyId}`);
+    expect(getRes.status).toBe(200);
+    const detail = ((await getRes.json()) as { project: ProjectDetail }).project;
+    expect(detail.records['13']).toMatchObject({
+      areaCode: '13',
+      areaName: '東京都',
+      isCompleted: true,
+      manualCompleted: true,
+      color: null,
+      memo: 'レガシーメモ',
+      todos: [],
+    });
+  });
+
+  it('validates inputs and returns 400/404 appropriately', async () => {
+    const emptyNameRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '   ' }),
+    });
+    expect(emptyNameRes.status).toBe(400);
+
+    const badTargetRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'テスト', mapType: 'japan', targetCount: 48 }),
+    });
+    expect(badTargetRes.status).toBe(400);
+
+    const badMapRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'テスト', mapType: 'mars' }),
+    });
+    expect(badMapRes.status).toBe(400);
+
+    const missingProjectRes = await app.request('/api/projects/non-existent-id');
+    expect(missingProjectRes.status).toBe(404);
+
+    const badPrefRes = await app.request('/api/projects/some-id/prefectures/99', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updatedAt: '2026-12-06T16:40', memo: '' }),
+    });
+    expect(badPrefRes.status).toBe(400);
+
+    // Check bad area color returns 400
+    const created = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'カラー検証' }),
+    });
+    const proj = ((await created.json()) as { project: ProjectDetail }).project;
+
+    const badColorRes = await app.request(`/api/projects/${proj.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T16:40',
+        memo: '',
+        color: 'not-a-hex',
+      }),
+    });
+    expect(badColorRes.status).toBe(400);
+
+    const badPatchTarget = await app.request(`/api/projects/${proj.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetCount: 0 }),
+    });
+    expect(badPatchTarget.status).toBe(400);
+
+    const badTodoMemoType = await app.request(`/api/projects/${proj.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T16:40',
+        memo: '',
+        todos: [{ title: '渋谷区', completed: false, memo: 123 }],
+      }),
+    });
+    expect(badTodoMemoType.status).toBe(400);
+
+    const tooLongTodoMemo = await app.request(`/api/projects/${proj.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T16:40',
+        memo: '',
+        todos: [{ title: '渋谷区', completed: false, memo: 'あ'.repeat(1001) }],
+      }),
+    });
+    expect(tooLongTodoMemo.status).toBe(400);
+  });
+
+  it('migrates area_todos without memo column and provides 7 rainbow colors', async () => {
+    expect(PRESET_COLORS.map((c) => c.label)).toEqual(['赤', '橙', '黄', '緑', '青', '藍', '紫']);
+    expect(getContrastingTextColor('#eab308')).toBe('#0f172a');
+    expect(getContrastingTextColor('#4f46e5')).toBe('#ffffff');
+
+    const prevId = 'no-todo-memo-project';
+    const prevPath = path.join(tempDir, `${prevId}.sqlite`);
+    const db = new DatabaseSync(prevPath);
+    try {
+      db.exec(`
+        CREATE TABLE project_meta (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          color TEXT NOT NULL DEFAULT '#22c55e',
+          map_type TEXT NOT NULL DEFAULT 'japan',
+          target_count INTEGER NOT NULL DEFAULT 47,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE area_records (
+          area_code TEXT PRIMARY KEY,
+          area_name TEXT NOT NULL,
+          manual_completed INTEGER NOT NULL DEFAULT 1,
+          color TEXT DEFAULT NULL,
+          updated_at TEXT NOT NULL,
+          memo TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE area_todos (
+          id TEXT PRIMARY KEY,
+          area_code TEXT NOT NULL,
+          title TEXT NOT NULL,
+          completed INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (area_code) REFERENCES area_records(area_code) ON DELETE CASCADE
+        );
+        INSERT INTO project_meta (id, name, description, color, map_type, target_count, created_at, updated_at)
+        VALUES ('${prevId}', '既存ToDo移行', '', '#22c55e', 'japan', 47, '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+        INSERT INTO area_records (area_code, area_name, manual_completed, color, updated_at, memo)
+        VALUES ('13', '東京都', 0, NULL, '2026-12-02T12:00', '');
+        INSERT INTO area_todos (id, area_code, title, completed, sort_order)
+        VALUES ('todo-1', '13', '新宿区', 1, 0);
+      `);
+    } finally {
+      db.close();
+    }
+
+    const getRes = await app.request(`/api/projects/${prevId}`);
+    expect(getRes.status).toBe(200);
+    const detail = ((await getRes.json()) as { project: ProjectDetail }).project;
+    expect(detail.records['13'].todos).toEqual([
+      { id: 'todo-1', title: '新宿区', completed: true, memo: '' },
+    ]);
+
+    const updateRes = await app.request(`/api/projects/${prevId}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-06T20:00',
+        memo: '',
+        color: '#eab308',
+        manualCompleted: false,
+        todos: [{ id: 'todo-1', title: '新宿区', completed: true, memo: '都庁訪問済み' }],
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updated = ((await updateRes.json()) as { project: ProjectDetail }).project;
+    expect(updated.records['13'].todos[0].memo).toBe('都庁訪問済み');
+  });
+
+  it('configures per-area colors and ToDos via project settings, preserves color on area save, and keeps settings on reset', async () => {
+    // 1. Create project with initial areaSettings (Tokyo custom color + Kanagawa ToDos)
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'プロジェクト設定管理テスト',
+        color: '#22c55e',
+        mapType: 'japan',
+        targetCount: 10,
+        areaSettings: {
+          '13': { color: '#ef4444', todos: [] },
+          '14': {
+            color: '#3b82f6',
+            todos: [
+              { id: 'todo-yokohama', title: '横浜市', memo: 'みなとみらい' },
+              { id: 'todo-kamakura', title: '鎌倉市' },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectDetail }).project;
+    expect(created.completedCount).toBe(0);
+    expect(created.records['13']).toEqual({
+      areaCode: '13',
+      areaName: '東京都',
+      isCompleted: false,
+      manualCompleted: false,
+      color: '#ef4444',
+      updatedAt: '',
+      memo: '',
+      todos: [],
+    });
+    expect(created.records['14']).toEqual({
+      areaCode: '14',
+      areaName: '神奈川県',
+      isCompleted: false,
+      manualCompleted: false,
+      color: '#3b82f6',
+      updatedAt: '',
+      memo: '',
+      todos: [
+        { id: 'todo-yokohama', title: '横浜市', completed: false, memo: 'みなとみらい' },
+        { id: 'todo-kamakura', title: '鎌倉市', completed: false, memo: '' },
+      ],
+    });
+
+    // 2. Save progress on Tokyo & Kanagawa WITHOUT passing `color` -> preserves project-configured colors
+    const saveTokyoRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-07T09:00',
+        memo: '東京完了',
+        manualCompleted: true,
+        todos: [],
+      }),
+    });
+    expect(saveTokyoRes.status).toBe(200);
+    const afterTokyoSave = ((await saveTokyoRes.json()) as { project: ProjectDetail }).project;
+    expect(afterTokyoSave.completedCount).toBe(1);
+    expect(afterTokyoSave.records['13'].color).toBe('#ef4444');
+
+    const saveKanagawaRes = await app.request(`/api/projects/${created.id}/areas/14`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-07T09:30',
+        memo: '横浜のみ完了',
+        manualCompleted: false,
+        todos: [
+          { id: 'todo-yokohama', title: '横浜市', completed: true, memo: 'みなとみらい確認済' },
+          { id: 'todo-kamakura', title: '鎌倉市', completed: false, memo: '' },
+        ],
+      }),
+    });
+    expect(saveKanagawaRes.status).toBe(200);
+    const afterKanagawaSave = ((await saveKanagawaRes.json()) as { project: ProjectDetail }).project;
+    expect(afterKanagawaSave.records['14'].color).toBe('#3b82f6');
+    expect(afterKanagawaSave.records['14'].isCompleted).toBe(false);
+
+    // 3. PATCH project settings: add a ToDo to Kanagawa, keep existing completion & memo, and clear Tokyo color
+    const patchRes = await app.request(`/api/projects/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'プロジェクト設定管理テスト（更新）',
+        targetCount: 5,
+        areaSettings: {
+          '13': { color: null, todos: [] },
+          '14': {
+            color: '#a855f7',
+            todos: [
+              { id: 'todo-yokohama', title: '横浜市' },
+              { id: 'todo-kamakura', title: '鎌倉市' },
+              { title: '川崎市', memo: '駅周辺' },
+            ],
+          },
+        },
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    const afterPatch = ((await patchRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPatch.name).toBe('プロジェクト設定管理テスト（更新）');
+    expect(afterPatch.targetCount).toBe(5);
+    expect(afterPatch.records['13'].color).toBeNull();
+    expect(afterPatch.records['13'].isCompleted).toBe(true);
+    expect(afterPatch.records['14'].color).toBe('#a855f7');
+    expect(afterPatch.records['14'].updatedAt).toBe('2026-12-07T09:30');
+    expect(afterPatch.records['14'].memo).toBe('横浜のみ完了');
+    expect(afterPatch.records['14'].todos).toHaveLength(3);
+    expect(afterPatch.records['14'].todos[0]).toEqual({
+      id: 'todo-yokohama',
+      title: '横浜市',
+      completed: true,
+      memo: 'みなとみらい確認済',
+    });
+    expect(afterPatch.records['14'].todos[2].title).toBe('川崎市');
+    expect(afterPatch.records['14'].todos[2].completed).toBe(false);
+    expect(afterPatch.records['14'].todos[2].memo).toBe('駅周辺');
+
+    // 4. Resetting area progress keeps color & ToDo definitions for Kanagawa, removes plain Tokyo record
+    const resetKanagawaRes = await app.request(`/api/projects/${created.id}/areas/14`, {
+      method: 'DELETE',
+    });
+    expect(resetKanagawaRes.status).toBe(200);
+    const afterResetKanagawa = ((await resetKanagawaRes.json()) as { project: ProjectDetail }).project;
+    expect(afterResetKanagawa.records['14']).toBeDefined();
+    expect(afterResetKanagawa.records['14'].color).toBe('#a855f7');
+    expect(afterResetKanagawa.records['14'].isCompleted).toBe(false);
+    expect(afterResetKanagawa.records['14'].updatedAt).toBe('');
+    expect(afterResetKanagawa.records['14'].memo).toBe('');
+    expect(afterResetKanagawa.records['14'].todos.map((t) => t.title)).toEqual([
+      '横浜市',
+      '鎌倉市',
+      '川崎市',
+    ]);
+    expect(afterResetKanagawa.records['14'].todos.every((t) => !t.completed && t.memo === '')).toBe(
+      true
+    );
+
+    const resetTokyoRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'DELETE',
+    });
+    expect(resetTokyoRes.status).toBe(200);
+    const afterResetTokyo = ((await resetTokyoRes.json()) as { project: ProjectDetail }).project;
+    expect(afterResetTokyo.records['13']).toBeUndefined();
+    expect(afterResetTokyo.completedCount).toBe(0);
+  });
+
+  it('validates areaSettings payload on project create and update', async () => {
+    const badWorldAreaRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '世界地図検証',
+        mapType: 'world',
+        areaSettings: {
+          '13': { color: '#ef4444' },
+        },
+      }),
+    });
+    expect(badWorldAreaRes.status).toBe(400);
+
+    const badColorRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '不正配色検証',
+        mapType: 'japan',
+        areaSettings: {
+          '13': { color: 'red' },
+        },
+      }),
+    });
+    expect(badColorRes.status).toBe(400);
+
+    const emptyTodoTitleRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '空ToDo検証',
+        mapType: 'japan',
+        areaSettings: {
+          '13': { todos: [{ title: '   ' }] },
+        },
+      }),
+    });
+    expect(emptyTodoTitleRes.status).toBe(400);
+  });
+
+  it('computes ToDo progress fill intensity (0%, 30% to 80% when partial, 100% on completion) and blends with white', () => {
+    expect(getAreaFillIntensity(undefined)).toBe(0);
+    expect(
+      getAreaFillIntensity({
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: false,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: [],
+      })
+    ).toBe(0);
+    expect(
+      getAreaFillIntensity({
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: true,
+        manualCompleted: true,
+        color: null,
+        updatedAt: '2026-12-07T08:00',
+        memo: '',
+        todos: [],
+      })
+    ).toBe(1);
+
+    const makeTodos = (done: number, total: number) =>
+      Array.from({ length: total }, (_, idx) => ({
+        id: `t-${idx}`,
+        title: `Task ${idx + 1}`,
+        completed: idx < done,
+        memo: '',
+      }));
+
+    // 0/4 -> 0
+    expect(
+      getAreaFillIntensity({
+        areaCode: '14',
+        areaName: '神奈川県',
+        isCompleted: false,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: makeTodos(0, 4),
+      })
+    ).toBe(0);
+
+    // 1/4 (25%) -> 0.3 + 0.25 * 0.5 = 0.425 (42.5%)
+    expect(
+      getAreaFillIntensity({
+        areaCode: '14',
+        areaName: '神奈川県',
+        isCompleted: false,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: makeTodos(1, 4),
+      })
+    ).toBeCloseTo(0.425);
+
+    // 2/4 (50%) -> 0.3 + 0.5 * 0.5 = 0.55 (55%)
+    expect(
+      getAreaFillIntensity({
+        areaCode: '14',
+        areaName: '神奈川県',
+        isCompleted: false,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: makeTodos(2, 4),
+      })
+    ).toBeCloseTo(0.55);
+
+    // 3/4 (75%) -> 0.3 + 0.75 * 0.5 = 0.675 (67.5%)
+    expect(
+      getAreaFillIntensity({
+        areaCode: '14',
+        areaName: '神奈川県',
+        isCompleted: false,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: makeTodos(3, 4),
+      })
+    ).toBeCloseTo(0.675);
+
+    // 4/4 (100%) -> 1.0 (full opacity)
+    expect(
+      getAreaFillIntensity({
+        areaCode: '14',
+        areaName: '神奈川県',
+        isCompleted: true,
+        manualCompleted: false,
+        color: null,
+        updatedAt: '2026-12-07T08:00',
+        memo: '',
+        todos: makeTodos(4, 4),
+      })
+    ).toBe(1);
+
+    expect(blendHexWithWhite('#000000', 0)).toBe('#ffffff');
+    expect(blendHexWithWhite('#000000', 0.5)).toBe('#808080');
+    expect(blendHexWithWhite('#ef4444', 1)).toBe('#ef4444');
+  });
+});
