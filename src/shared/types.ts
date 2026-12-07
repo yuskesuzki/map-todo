@@ -7,11 +7,40 @@ export interface AreaInfo {
   region: string;
 }
 
+export interface UserSnapshot {
+  id: string | null;
+  name: string;
+  icon: string;
+  color: string;
+}
+
+export interface MasterUser {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateUserInput {
+  name: string;
+  icon: string;
+  color: string;
+}
+
+export interface UpdateUserInput {
+  name?: string;
+  icon?: string;
+  color?: string;
+}
+
 export interface TodoItem {
   id: string;
   title: string;
   completed: boolean;
   memo: string;
+  completedBy?: UserSnapshot | null;
 }
 
 export interface AreaRecord {
@@ -22,6 +51,7 @@ export interface AreaRecord {
   color: string | null;
   updatedAt: string;
   memo: string;
+  updatedBy?: UserSnapshot | null;
   todos: TodoItem[];
 }
 
@@ -77,6 +107,7 @@ export interface UpsertAreaTodoInput {
   title: string;
   completed: boolean;
   memo?: string;
+  completedBy?: UserSnapshot | null;
 }
 
 export interface UpsertAreaRecordInput {
@@ -84,5 +115,6 @@ export interface UpsertAreaRecordInput {
   memo: string;
   color?: string | null;
   manualCompleted?: boolean;
+  updatedBy?: UserSnapshot | null;
   todos?: UpsertAreaTodoInput[];
 }

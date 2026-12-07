@@ -1,8 +1,11 @@
 import type {
   CreateProjectInput,
+  CreateUserInput,
+  MasterUser,
   ProjectDetail,
   ProjectSummary,
   UpdateProjectInput,
+  UpdateUserInput,
   UpsertAreaRecordInput,
 } from '../shared/types.ts';
 
@@ -87,6 +90,42 @@ export async function clearAreaRecord(
 export async function deleteProject(id: string): Promise<void> {
   await requestJson<{ deleted: boolean; id: string }>(
     `/api/projects/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function fetchUsers(): Promise<MasterUser[]> {
+  const data = await requestJson<{ users: MasterUser[] }>('/api/users');
+  return data.users;
+}
+
+export async function createUser(input: CreateUserInput): Promise<MasterUser> {
+  const data = await requestJson<{ user: MasterUser }>('/api/users', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.user;
+}
+
+export async function updateUser(
+  id: string,
+  input: UpdateUserInput
+): Promise<MasterUser> {
+  const data = await requestJson<{ user: MasterUser }>(
+    `/api/users/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.user;
+}
+
+export async function deleteUser(id: string): Promise<void> {
+  await requestJson<{ deleted: boolean; id: string }>(
+    `/api/users/${encodeURIComponent(id)}`,
     {
       method: 'DELETE',
     }

@@ -11,10 +11,12 @@ import {
   Settings,
   Target,
   Trophy,
+  Users,
 } from 'lucide-react';
 import {
   clearAreaRecord,
   fetchProject,
+  fetchUsers,
   saveAreaRecord,
 } from '../api/client.ts';
 import { AreaDialog } from '../components/AreaDialog.tsx';
@@ -22,13 +24,19 @@ import { AreaTooltip } from '../components/AreaTooltip.tsx';
 import { JapanMap } from '../components/JapanMap.tsx';
 import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
+import { UserBadge } from '../components/UserBadge.tsx';
 import {
   getAreaByCode,
   getAreasForMapType,
   getAreaUnitLabel,
 } from '../shared/areas.ts';
 import { formatDialogDateTime } from '../shared/datetime.ts';
-import type { ProjectDetail, UpsertAreaRecordInput } from '../shared/types.ts';
+import type {
+  MasterUser,
+  ProjectDetail,
+  UpsertAreaRecordInput,
+  UserSnapshot,
+} from '../shared/types.ts';
 
 const WorldMap = lazy(() =>
   import('../components/WorldMap.tsx').then((m) => ({ default: m.WorldMap }))
@@ -39,6 +47,8 @@ type FilterMode = 'all' | 'unchecked' | 'completed';
 export function ProjectMapPage() {
   const { id } = useParams<{ id: string }>();
   const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [users, setUsers] = useState<MasterUser[]>([]);
+  const [activeUserId, setActiveUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -51,6 +61,7 @@ export function ProjectMapPage() {
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [areaSearch, setAreaSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<string>('all');
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'areas'>('general');
@@ -63,8 +74,9 @@ export function ProjectMapPage() {
     setLoading(true);
     setLoadError(null);
     try {
-      const detail = await fetchProject(id);
+      const [detail, userList] = await Promise.all([fetchProject(id), fetchUsers()]);
       setProject(detail);
+      setUsers(userList);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'プロジェクトの読み込みに失敗しました');
     } finally {
@@ -162,18 +174,88 @@ export function ProjectMapPage() {
     [project]
   );
 
+  const userFilterOptions = useMemo(() => {
+    const options: Array<{
+      key: string;
+      user: UserSnapshot;
+      label: string;
+    }> = [];
+    const seenKeys = new Set<string>();
+
+    for (const u of users) {
+      seenKeys.add(u.id);
+      options.push({
+        key: u.id,
+        user: { id: u.id, name: u.name, icon: u.icon, color: u.color },
+        label: `${u.icon} ${u.name}`,
+      });
+    }
+
+    if (project) {
+      const addSnapshotIfMissing = (snap?: UserSnapshot | null) => {
+        if (!snap) return;
+        const key = snap.id ?? `name:${snap.name}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        options.push({
+          key,
+          user: snap,
+          label: `${snap.icon} ${snap.name}（削除済）`,
+        });
+      };
+
+      for (const record of Object.values(project.records)) {
+        addSnapshotIfMissing(record.updatedBy);
+        for (const todo of record.todos) {
+          if (todo.completed) {
+            addSnapshotIfMissing(todo.completedBy);
+          }
+        }
+      }
+    }
+
+    return options;
+  }, [users, project]);
+
+  const selectedFilterOption = useMemo(
+    () => userFilterOptions.find((opt) => opt.key === userFilter) ?? null,
+    [userFilterOptions, userFilter]
+  );
+
   const filteredAreas = useMemo(() => {
     if (!project) {
       return [];
     }
     const query = areaSearch.trim().toLowerCase();
+    const matchesUserKey = (snap?: UserSnapshot | null) => {
+      if (!snap) return false;
+      const key = snap.id ?? `name:${snap.name}`;
+      return key === userFilter;
+    };
+
     return allAreas.filter((area) => {
-      const isCompleted = Boolean(project.records[area.code]?.isCompleted);
+      const record = project.records[area.code];
+      const isCompleted = Boolean(record?.isCompleted);
       if (filterMode === 'unchecked' && isCompleted) {
         return false;
       }
       if (filterMode === 'completed' && !isCompleted) {
         return false;
+      }
+      if (userFilter === 'unassigned') {
+        const hasAnyUser =
+          Boolean(record?.updatedBy) ||
+          Boolean(record?.todos.some((t) => t.completed && Boolean(t.completedBy)));
+        if (hasAnyUser) {
+          return false;
+        }
+      } else if (userFilter !== 'all') {
+        const matched =
+          matchesUserKey(record?.updatedBy) ||
+          Boolean(record?.todos.some((t) => t.completed && matchesUserKey(t.completedBy)));
+        if (!matched) {
+          return false;
+        }
       }
       if (
         query &&
@@ -184,7 +266,7 @@ export function ProjectMapPage() {
       }
       return true;
     });
-  }, [project, allAreas, filterMode, areaSearch]);
+  }, [project, allAreas, filterMode, areaSearch, userFilter]);
 
   if (loading) {
     return (
@@ -389,6 +471,32 @@ export function ProjectMapPage() {
                 済 ({project.completedCount})
               </button>
             </div>
+
+            <div className="mt-2 flex items-center gap-1.5">
+              {selectedFilterOption ? (
+                <UserBadge
+                  user={selectedFilterOption.user}
+                  size="xs"
+                  showName={false}
+                />
+              ) : (
+                <Users className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              )}
+              <select
+                value={userFilter}
+                onChange={(e) => setUserFilter(e.target.value)}
+                aria-label="利用者で絞り込み"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-slate-400 focus:outline-none"
+              >
+                <option value="all">すべての利用者</option>
+                <option value="unassigned">利用者未指定</option>
+                {userFilterOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="flex-1 divide-y divide-slate-100 overflow-y-auto">
@@ -461,11 +569,16 @@ export function ProjectMapPage() {
                           </span>
                         </div>
                       )}
-                      {record && (record.updatedAt || record.memo.trim()) && (
+                      {record && (record.updatedAt || record.memo.trim() || record.updatedBy) && (
                         <div className="mt-0.5 space-y-0.5 text-xs text-slate-500">
-                          {record.updatedAt && (
-                            <div>{formatDialogDateTime(record.updatedAt)}</div>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            {record.updatedAt && (
+                              <span>{formatDialogDateTime(record.updatedAt)}</span>
+                            )}
+                            {record.updatedBy && (
+                              <UserBadge user={record.updatedBy} size="xs" />
+                            )}
+                          </div>
                           {record.memo.trim() && (
                             <p className="truncate text-slate-700">{record.memo}</p>
                           )}
@@ -492,6 +605,9 @@ export function ProjectMapPage() {
         area={selectedArea}
         record={selectedAreaCode ? project.records[selectedAreaCode] : undefined}
         accentColor={project.color}
+        users={users}
+        selectedUserId={activeUserId}
+        onSelectUserId={setActiveUserId}
         isSubmitting={dialogSubmitting}
         errorMessage={dialogError}
         onClose={() => setSelectedAreaCode(null)}
@@ -512,6 +628,9 @@ export function ProjectMapPage() {
         area={muniMapArea}
         record={muniMapAreaCode ? project.records[muniMapAreaCode] : undefined}
         accentColor={project.color}
+        users={users}
+        selectedUserId={activeUserId}
+        onSelectUserId={setActiveUserId}
         isSubmitting={dialogSubmitting}
         errorMessage={dialogError}
         onBackToAreaDialog={() => {

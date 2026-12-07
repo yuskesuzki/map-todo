@@ -11,7 +11,7 @@ import {
   getContrastingTextColor,
   PRESET_COLORS,
 } from '../src/shared/colors.ts';
-import type { ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
+import type { MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
 import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
 
 describe('Map Todo API & per-project SQLite persistence', () => {
@@ -81,6 +81,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       color: '#f59e0b',
       updatedAt: '2026-12-06T16:40',
       memo: '東京本社の確認完了',
+      updatedBy: null,
       todos: [],
     });
 
@@ -111,8 +112,14 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(afterPartial.isTargetAchieved).toBe(false);
     expect(afterPartial.records['14'].isCompleted).toBe(false);
     expect(afterPartial.records['14'].todos).toEqual([
-      { id: 't1', title: '横浜市鶴見区', completed: true, memo: '駅周辺を調査' },
-      { id: 't2', title: '鎌倉市', completed: false, memo: '' },
+      {
+        id: 't1',
+        title: '横浜市鶴見区',
+        completed: true,
+        memo: '駅周辺を調査',
+        completedBy: null,
+      },
+      { id: 't2', title: '鎌倉市', completed: false, memo: '', completedBy: null },
     ]);
 
     // 4. Complete remaining ToDo for Kanagawa -> reaches targetCount (2)
@@ -187,6 +194,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       color: '#f59e0b',
       updatedAt: '',
       memo: '',
+      updatedBy: null,
       todos: [],
     });
 
@@ -454,7 +462,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(getRes.status).toBe(200);
     const detail = ((await getRes.json()) as { project: ProjectDetail }).project;
     expect(detail.records['13'].todos).toEqual([
-      { id: 'todo-1', title: '新宿区', completed: true, memo: '' },
+      { id: 'todo-1', title: '新宿区', completed: true, memo: '', completedBy: null },
     ]);
 
     const updateRes = await app.request(`/api/projects/${prevId}/areas/13`, {
@@ -506,6 +514,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       color: '#ef4444',
       updatedAt: '',
       memo: '',
+      updatedBy: null,
       todos: [],
     });
     expect(created.records['14']).toEqual({
@@ -516,9 +525,16 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       color: '#3b82f6',
       updatedAt: '',
       memo: '',
+      updatedBy: null,
       todos: [
-        { id: 'todo-yokohama', title: '横浜市', completed: false, memo: 'みなとみらい' },
-        { id: 'todo-kamakura', title: '鎌倉市', completed: false, memo: '' },
+        {
+          id: 'todo-yokohama',
+          title: '横浜市',
+          completed: false,
+          memo: 'みなとみらい',
+          completedBy: null,
+        },
+        { id: 'todo-kamakura', title: '鎌倉市', completed: false, memo: '', completedBy: null },
       ],
     });
 
@@ -591,6 +607,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       title: '横浜市',
       completed: true,
       memo: 'みなとみらい確認済',
+      completedBy: null,
     });
     expect(afterPatch.records['14'].todos[2].title).toBe('川崎市');
     expect(afterPatch.records['14'].todos[2].completed).toBe(false);
@@ -810,5 +827,111 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       expect(islands.length).toBeGreaterThan(0);
       expect(mainland.length + islands.length).toBe(all.length);
     }
+  });
+
+  it('manages master users (CRUD) and preserves user snapshots on area/ToDo records even after user deletion', async () => {
+    // 1. Create users
+    const createUser1 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '田中 太郎', icon: '🦊', color: '#f97316' }),
+    });
+    expect(createUser1.status).toBe(201);
+    const user1 = ((await createUser1.json()) as { user: MasterUser }).user;
+    expect(user1.name).toBe('田中 太郎');
+    expect(user1.icon).toBe('🦊');
+    expect(user1.color).toBe('#f97316');
+
+    const createUser2 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '佐藤 花子', icon: '🌸', color: '#ec4899' }),
+    });
+    expect(createUser2.status).toBe(201);
+    const user2 = ((await createUser2.json()) as { user: MasterUser }).user;
+
+    // 2. List & update user
+    const listRes = await app.request('/api/users');
+    expect(listRes.status).toBe(200);
+    const listed = ((await listRes.json()) as { users: MasterUser[] }).users;
+    expect(listed).toHaveLength(2);
+
+    const patchUserRes = await app.request(`/api/users/${user1.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '田中 次郎', icon: '🧭' }),
+    });
+    expect(patchUserRes.status).toBe(200);
+    const updatedUser1 = ((await patchUserRes.json()) as { user: MasterUser }).user;
+    expect(updatedUser1.name).toBe('田中 次郎');
+    expect(updatedUser1.icon).toBe('🧭');
+
+    // 3. Create project and record area/ToDo updates with user snapshots
+    const projRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '利用者記録テスト', mapType: 'japan' }),
+    });
+    const project = ((await projRes.json()) as { project: ProjectDetail }).project;
+
+    const putRes = await app.request(`/api/projects/${project.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-07T16:30',
+        memo: '新宿区完了',
+        manualCompleted: false,
+        updatedBy: {
+          id: updatedUser1.id,
+          name: updatedUser1.name,
+          icon: updatedUser1.icon,
+          color: updatedUser1.color,
+        },
+        todos: [
+          {
+            id: 't-shinjuku',
+            title: '新宿区',
+            completed: true,
+            completedBy: {
+              id: user2.id,
+              name: user2.name,
+              icon: user2.icon,
+              color: user2.color,
+            },
+          },
+          {
+            id: 't-shibuya',
+            title: '渋谷区',
+            completed: false,
+            completedBy: null,
+          },
+        ],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const afterPut = ((await putRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPut.records['13'].updatedBy).toEqual({
+      id: updatedUser1.id,
+      name: '田中 次郎',
+      icon: '🧭',
+      color: '#f97316',
+    });
+    expect(afterPut.records['13'].todos[0].completedBy).toEqual({
+      id: user2.id,
+      name: '佐藤 花子',
+      icon: '🌸',
+      color: '#ec4899',
+    });
+
+    // 4. Delete both users from master -> snapshots remain intact in project records
+    const del1 = await app.request(`/api/users/${user1.id}`, { method: 'DELETE' });
+    const del2 = await app.request(`/api/users/${user2.id}`, { method: 'DELETE' });
+    expect(del1.status).toBe(200);
+    expect(del2.status).toBe(200);
+
+    const getProjRes = await app.request(`/api/projects/${project.id}`);
+    const afterDeleteUsers = ((await getProjRes.json()) as { project: ProjectDetail }).project;
+    expect(afterDeleteUsers.records['13'].updatedBy?.name).toBe('田中 次郎');
+    expect(afterDeleteUsers.records['13'].todos[0].completedBy?.name).toBe('佐藤 花子');
   });
 });

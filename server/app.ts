@@ -13,6 +13,7 @@ import type {
   AreaTodoSettingInput,
   MapType,
   UpsertAreaTodoInput,
+  UserSnapshot,
 } from '../src/shared/types.ts';
 import { WORLD_COUNTRY_BY_CODE } from '../src/shared/worldCountries.ts';
 import {
@@ -26,6 +27,12 @@ import {
   updateProject,
   upsertAreaRecord,
 } from './db.ts';
+import {
+  createUser,
+  deleteUser,
+  listUsers,
+  updateUser,
+} from './usersDb.ts';
 
 const AREA_CODE_PATTERN = /^[A-Za-z0-9_-]{1,16}$/;
 
@@ -45,6 +52,44 @@ function parsePrefCode(raw: string): string | null {
   return JAPAN_AREA_BY_CODE[code] ? code : null;
 }
 
+function parseUserSnapshotBody(
+  raw: unknown
+): { ok: true; value?: UserSnapshot | null } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: '利用者の形式が不正です' };
+  }
+  const obj = raw as { id?: unknown; name?: unknown; icon?: unknown; color?: unknown };
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (!name || name.length > 50) {
+    return { ok: false, error: '利用者名は1〜50文字で指定してください' };
+  }
+  const icon = typeof obj.icon === 'string' ? obj.icon.trim() : '';
+  if (!icon || icon.length > 16) {
+    return { ok: false, error: '利用者アイコンの形式が不正です' };
+  }
+  if (!isValidHexColor(obj.color)) {
+    return { ok: false, error: '利用者カラーの形式が不正です' };
+  }
+  if (obj.id !== undefined && obj.id !== null && typeof obj.id !== 'string') {
+    return { ok: false, error: '利用者IDの形式が不正です' };
+  }
+  return {
+    ok: true,
+    value: {
+      id: typeof obj.id === 'string' ? obj.id : null,
+      name,
+      icon,
+      color: obj.color,
+    },
+  };
+}
+
 function parseTodosBody(
   raw: unknown
 ): { ok: true; todos?: UpsertAreaTodoInput[] } | { ok: false; error: string } {
@@ -60,7 +105,13 @@ function parseTodosBody(
     if (!item || typeof item !== 'object') {
       return { ok: false, error: 'ToDo項目の形式が不正です' };
     }
-    const obj = item as { id?: unknown; title?: unknown; completed?: unknown; memo?: unknown };
+    const obj = item as {
+      id?: unknown;
+      title?: unknown;
+      completed?: unknown;
+      memo?: unknown;
+      completedBy?: unknown;
+    };
     const title = typeof obj.title === 'string' ? obj.title.trim() : '';
     if (!title) {
       return { ok: false, error: 'ToDo項目のタイトルは必須です' };
@@ -80,11 +131,16 @@ function parseTodosBody(
     if (typeof obj.memo === 'string' && obj.memo.length > 1000) {
       return { ok: false, error: 'ToDo項目のメモは1000文字以内で入力してください' };
     }
+    const parsedCompletedBy = parseUserSnapshotBody(obj.completedBy);
+    if (!parsedCompletedBy.ok) {
+      return { ok: false, error: parsedCompletedBy.error };
+    }
     todos.push({
       id: typeof obj.id === 'string' ? obj.id : undefined,
       title,
       completed: obj.completed,
       memo: typeof obj.memo === 'string' ? obj.memo : '',
+      completedBy: parsedCompletedBy.value,
     });
   }
 
@@ -182,6 +238,7 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     memo?: unknown;
     color?: unknown;
     manualCompleted?: unknown;
+    updatedBy?: unknown;
     todos?: unknown;
   };
   try {
@@ -211,6 +268,11 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     return c.json({ error: '完了フラグの形式が不正です' }, 400);
   }
 
+  const parsedUpdatedBy = parseUserSnapshotBody(body.updatedBy);
+  if (!parsedUpdatedBy.ok) {
+    return c.json({ error: parsedUpdatedBy.error }, 400);
+  }
+
   const parsedTodos = parseTodosBody(body.todos);
   if (!parsedTodos.ok) {
     return c.json({ error: parsedTodos.error }, 400);
@@ -222,6 +284,7 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     color,
     manualCompleted:
       typeof body.manualCompleted === 'boolean' ? body.manualCompleted : undefined,
+    updatedBy: parsedUpdatedBy.value,
     todos: parsedTodos.todos,
   });
 
@@ -251,6 +314,103 @@ function handleDeleteArea(c: Context, dataDir: string, id: string, areaCode: str
 
 export function createApp(dataDir: string = getDefaultDataDir()): Hono {
   const app = new Hono();
+
+  app.get('/api/users', (c) => {
+    const users = listUsers(dataDir);
+    return c.json({ users });
+  });
+
+  app.post('/api/users', async (c) => {
+    let body: { name?: unknown; icon?: unknown; color?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name) {
+      return c.json({ error: '利用者名は必須です' }, 400);
+    }
+    if (name.length > 50) {
+      return c.json({ error: '利用者名は50文字以内で入力してください' }, 400);
+    }
+
+    const icon = typeof body.icon === 'string' ? body.icon.trim() : '';
+    if (!icon || icon.length > 16) {
+      return c.json({ error: 'アイコンの形式が不正です' }, 400);
+    }
+
+    if (!isValidHexColor(body.color)) {
+      return c.json({ error: 'カラーの形式が不正です' }, 400);
+    }
+
+    const user = createUser(dataDir, { name, icon, color: body.color });
+    return c.json({ user }, 201);
+  });
+
+  app.patch('/api/users/:id', async (c) => {
+    const userId = c.req.param('id');
+    if (!isValidProjectId(userId)) {
+      return c.json({ error: '利用者が見つかりません' }, 404);
+    }
+
+    let body: { name?: unknown; icon?: unknown; color?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    let name: string | undefined;
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string' || !body.name.trim()) {
+        return c.json({ error: '利用者名は必須です' }, 400);
+      }
+      if (body.name.trim().length > 50) {
+        return c.json({ error: '利用者名は50文字以内で入力してください' }, 400);
+      }
+      name = body.name.trim();
+    }
+
+    let icon: string | undefined;
+    if (body.icon !== undefined) {
+      if (
+        typeof body.icon !== 'string' ||
+        !body.icon.trim() ||
+        body.icon.trim().length > 16
+      ) {
+        return c.json({ error: 'アイコンの形式が不正です' }, 400);
+      }
+      icon = body.icon.trim();
+    }
+
+    let color: string | undefined;
+    if (body.color !== undefined) {
+      if (!isValidHexColor(body.color)) {
+        return c.json({ error: 'カラーの形式が不正です' }, 400);
+      }
+      color = body.color;
+    }
+
+    const user = updateUser(dataDir, userId, { name, icon, color });
+    if (!user) {
+      return c.json({ error: '利用者が見つかりません' }, 404);
+    }
+    return c.json({ user });
+  });
+
+  app.delete('/api/users/:id', (c) => {
+    const userId = c.req.param('id');
+    if (!isValidProjectId(userId)) {
+      return c.json({ error: '利用者が見つかりません' }, 404);
+    }
+    const deleted = deleteUser(dataDir, userId);
+    if (!deleted) {
+      return c.json({ error: '利用者が見つかりません' }, 404);
+    }
+    return c.json({ deleted: true, id: userId });
+  });
 
   app.get('/api/projects', (c) => {
     const projects = listProjects(dataDir);

@@ -22,15 +22,21 @@ import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import type {
   AreaInfo,
   AreaRecord,
+  MasterUser,
   TodoItem,
   UpsertAreaRecordInput,
+  UserSnapshot,
 } from '../shared/types.ts';
+import { UserBadge } from './UserBadge.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
 interface MunicipalityMapDialogProps {
   area: AreaInfo | null;
   record?: AreaRecord;
   accentColor: string;
+  users: MasterUser[];
+  selectedUserId: string | null;
+  onSelectUserId: (userId: string | null) => void;
   isSubmitting: boolean;
   errorMessage: string | null;
   onBackToAreaDialog: () => void;
@@ -43,6 +49,9 @@ export function MunicipalityMapDialog({
   area,
   record,
   accentColor,
+  users,
+  selectedUserId,
+  onSelectUserId,
   isSubmitting,
   errorMessage,
   onBackToAreaDialog,
@@ -149,6 +158,22 @@ export function MunicipalityMapDialog({
     return map;
   }, [todos]);
 
+  const activeUserSnapshot: UserSnapshot | null = useMemo(() => {
+    if (!selectedUserId) {
+      return null;
+    }
+    const found = users.find((u) => u.id === selectedUserId);
+    if (!found) {
+      return null;
+    }
+    return {
+      id: found.id,
+      name: found.name,
+      icon: found.icon,
+      color: found.color,
+    };
+  }, [users, selectedUserId]);
+
   const activeView = useMemo(() => {
     if (!mapData) {
       return null;
@@ -200,7 +225,12 @@ export function MunicipalityMapDialog({
 
     const nextTodos = todos.map((t) =>
       t.id === selectedTodo.id
-        ? { ...t, completed: editCompleted, memo: editComment.trim().slice(0, 1000) }
+        ? {
+            ...t,
+            completed: editCompleted,
+            memo: editComment.trim().slice(0, 1000),
+            completedBy: editCompleted ? activeUserSnapshot : null,
+          }
         : t
     );
 
@@ -208,11 +238,13 @@ export function MunicipalityMapDialog({
       updatedAt: getLocalDateTimeInputValue(),
       memo: record?.memo ?? '',
       manualCompleted: false,
+      updatedBy: activeUserSnapshot,
       todos: nextTodos.map((t) => ({
         id: t.id,
         title: t.title,
         completed: t.completed,
         memo: t.memo,
+        completedBy: t.completed ? t.completedBy ?? null : null,
       })),
     });
     setSelectedMuni(null);
@@ -563,6 +595,12 @@ export function MunicipalityMapDialog({
                 </span>
               )}
             </div>
+            {hoveredTodo?.completed && hoveredTodo.completedBy && (
+              <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
+                <span>マーク:</span>
+                <UserBadge user={hoveredTodo.completedBy} size="xs" />
+              </div>
+            )}
             {hoveredTodo?.memo.trim() && (
               <p className="mt-1 whitespace-pre-wrap break-words text-slate-600">
                 {hoveredTodo.memo}
@@ -635,6 +673,53 @@ export function MunicipalityMapDialog({
                         クリックで切替
                       </span>
                     </button>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-700">
+                        マークする利用者
+                      </span>
+                      {selectedTodo.completed && selectedTodo.completedBy && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                          現在:
+                          <UserBadge user={selectedTodo.completedBy} size="xs" />
+                        </span>
+                      )}
+                    </div>
+                    {users.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        利用者が未登録です（トップ画面の「利用者マスタ」から登録できます）
+                      </p>
+                    ) : (
+                      <div className="flex max-h-20 flex-wrap gap-1.5 overflow-y-auto">
+                        <button
+                          type="button"
+                          onClick={() => onSelectUserId(null)}
+                          className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                            selectedUserId === null
+                              ? 'border-slate-900 bg-slate-50 text-slate-900 ring-1 ring-slate-900/20'
+                              : 'border-slate-200 bg-white text-slate-600'
+                          }`}
+                        >
+                          未指定
+                        </button>
+                        {users.map((user) => (
+                          <button
+                            key={user.id}
+                            type="button"
+                            onClick={() => onSelectUserId(user.id)}
+                            className={`inline-flex items-center rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                              selectedUserId === user.id
+                                ? 'border-slate-900 bg-slate-50 text-slate-900 ring-1 ring-slate-900/20'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
+                          >
+                            <UserBadge user={user} size="xs" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div>

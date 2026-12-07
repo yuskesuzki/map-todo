@@ -8,14 +8,18 @@ import {
   Plus,
   Target,
   Trash2,
+  Users,
 } from 'lucide-react';
-import { deleteProject, fetchProjects } from '../api/client.ts';
+import { deleteProject, fetchProjects, fetchUsers } from '../api/client.ts';
+import { UserMasterDialog } from '../components/UserMasterDialog.tsx';
 import { getAreaUnitLabel } from '../shared/areas.ts';
 import { formatProjectTimestamp } from '../shared/datetime.ts';
-import type { ProjectSummary } from '../shared/types.ts';
+import type { MasterUser, ProjectSummary } from '../shared/types.ts';
 
 export function ProjectListPage() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [users, setUsers] = useState<MasterUser[]>([]);
+  const [userMasterOpen, setUserMasterOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
@@ -25,8 +29,9 @@ export function ProjectListPage() {
     setLoading(true);
     setError(null);
     try {
-      const list = await fetchProjects();
+      const [list, userList] = await Promise.all([fetchProjects(), fetchUsers()]);
       setProjects(list);
+      setUsers(userList);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'プロジェクト一覧の取得に失敗しました');
     } finally {
@@ -72,13 +77,27 @@ export function ProjectListPage() {
             </div>
           </div>
 
-          <Link
-            to="/projects/new"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-slate-800"
-          >
-            <Plus className="h-4 w-4" />
-            新規プロジェクト作成
-          </Link>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setUserMasterOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 shadow-xs transition-colors hover:bg-slate-50"
+            >
+              <Users className="h-4 w-4 text-slate-600" />
+              利用者マスタ
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-bold text-slate-700">
+                {users.length}
+              </span>
+            </button>
+
+            <Link
+              to="/projects/new"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-slate-800"
+            >
+              <Plus className="h-4 w-4" />
+              新規プロジェクト作成
+            </Link>
+          </div>
         </div>
       </header>
 
@@ -293,6 +312,12 @@ export function ProjectListPage() {
           </div>
         </div>
       )}
+      <UserMasterDialog
+        isOpen={userMasterOpen}
+        users={users}
+        onClose={() => setUserMasterOpen(false)}
+        onUsersChange={setUsers}
+      />
     </div>
   );
 }

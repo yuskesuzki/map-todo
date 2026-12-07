@@ -20,15 +20,21 @@ import type {
   AreaInfo,
   AreaRecord,
   MapType,
+  MasterUser,
   TodoItem,
   UpsertAreaRecordInput,
+  UserSnapshot,
 } from '../shared/types.ts';
+import { UserBadge } from './UserBadge.tsx';
 
 interface AreaDialogProps {
   mapType: MapType;
   area: AreaInfo | null;
   record?: AreaRecord;
   accentColor: string;
+  users: MasterUser[];
+  selectedUserId: string | null;
+  onSelectUserId: (userId: string | null) => void;
   isSubmitting: boolean;
   errorMessage: string | null;
   onClose: () => void;
@@ -43,6 +49,9 @@ export function AreaDialog({
   area,
   record,
   accentColor,
+  users,
+  selectedUserId,
+  onSelectUserId,
   isSubmitting,
   errorMessage,
   onClose,
@@ -104,6 +113,22 @@ export function AreaDialog({
     });
   }, [todos, todoSearch, showUncheckedOnly]);
 
+  const activeUserSnapshot: UserSnapshot | null = useMemo(() => {
+    if (!selectedUserId) {
+      return null;
+    }
+    const found = users.find((u) => u.id === selectedUserId);
+    if (!found) {
+      return null;
+    }
+    return {
+      id: found.id,
+      name: found.name,
+      icon: found.icon,
+      color: found.color,
+    };
+  }, [users, selectedUserId]);
+
   if (!area) {
     return null;
   }
@@ -129,9 +154,17 @@ export function AreaDialog({
 
   const handleToggleTodo = (todoId: string) => {
     setTodos((prev) =>
-      prev.map((todo) =>
-        todo.id === todoId ? { ...todo, completed: !todo.completed } : todo
-      )
+      prev.map((todo) => {
+        if (todo.id !== todoId) {
+          return todo;
+        }
+        const nextCompleted = !todo.completed;
+        return {
+          ...todo,
+          completed: nextCompleted,
+          completedBy: nextCompleted ? activeUserSnapshot : null,
+        };
+      })
     );
   };
 
@@ -159,11 +192,13 @@ export function AreaDialog({
       updatedAt,
       memo,
       manualCompleted: todos.length === 0,
+      updatedBy: activeUserSnapshot,
       todos: todos.map((t) => ({
         id: t.id,
         title: t.title,
         completed: t.completed,
         memo: t.memo,
+        completedBy: t.completed ? t.completedBy ?? null : null,
       })),
     });
   };
@@ -296,7 +331,17 @@ export function AreaDialog({
                     <button
                       type="button"
                       onClick={() =>
-                        setTodos((prev) => prev.map((t) => ({ ...t, completed: true })))
+                        setTodos((prev) =>
+                          prev.map((t) =>
+                            t.completed
+                              ? t
+                              : {
+                                  ...t,
+                                  completed: true,
+                                  completedBy: activeUserSnapshot,
+                                }
+                          )
+                        )
                       }
                       className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                     >
@@ -306,7 +351,13 @@ export function AreaDialog({
                     <button
                       type="button"
                       onClick={() =>
-                        setTodos((prev) => prev.map((t) => ({ ...t, completed: false })))
+                        setTodos((prev) =>
+                          prev.map((t) => ({
+                            ...t,
+                            completed: false,
+                            completedBy: null,
+                          }))
+                        )
                       }
                       className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                     >
@@ -375,6 +426,13 @@ export function AreaDialog({
                                   {todo.title}
                                 </span>
                               </label>
+                              {todo.completed && todo.completedBy && (
+                                <UserBadge
+                                  user={todo.completedBy}
+                                  size="xs"
+                                  className="max-w-[110px] shrink-0"
+                                />
+                              )}
                               <button
                                 type="button"
                                 onClick={() => toggleTodoMemoEditor(todo.id)}
@@ -422,6 +480,58 @@ export function AreaDialog({
                 </div>
               </section>
             )}
+
+            {/* Actor / User selector */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  更新者・マークする利用者
+                </span>
+                {record?.updatedBy && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                    前回:
+                    <UserBadge user={record.updatedBy} size="xs" />
+                  </span>
+                )}
+              </div>
+
+              {users.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  利用者が未登録です（プロジェクト一覧画面の「利用者マスタ」から登録できます）
+                </p>
+              ) : (
+                <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => onSelectUserId(null)}
+                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-all ${
+                      selectedUserId === null
+                        ? 'border-slate-900 bg-white text-slate-900 ring-2 ring-slate-900/15'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                    }`}
+                  >
+                    未指定
+                  </button>
+                  {users.map((user) => {
+                    const selected = selectedUserId === user.id;
+                    return (
+                      <button
+                        key={user.id}
+                        type="button"
+                        onClick={() => onSelectUserId(user.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all ${
+                          selected
+                            ? 'border-slate-900 bg-white text-slate-900 ring-2 ring-slate-900/15'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                        }`}
+                      >
+                        <UserBadge user={user} size="xs" />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Updated at */}
             <div>

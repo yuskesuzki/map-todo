@@ -1,6 +1,7 @@
 import { blendHexWithWhite, getAreaFillIntensity } from '../shared/colors.ts';
 import { formatDialogDateTime } from '../shared/datetime.ts';
 import type { AreaInfo, AreaRecord } from '../shared/types.ts';
+import { UserBadge } from './UserBadge.tsx';
 
 interface AreaTooltipProps {
   area: AreaInfo | null;
@@ -94,6 +95,12 @@ export function AreaTooltip({
             <div className="text-slate-500">
               <span className="font-medium text-slate-600">更新日時: </span>
               {formatDialogDateTime(record.updatedAt)}
+            </div>
+          )}
+          {record.updatedBy && (
+            <div className="flex items-center gap-1.5 text-slate-500">
+              <span className="font-medium text-slate-600">更新者: </span>
+              <UserBadge user={record.updatedBy} size="xs" />
             </div>
           )}
           <div className="whitespace-pre-wrap break-words text-slate-800">

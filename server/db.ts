@@ -14,7 +14,9 @@ import type {
   TodoItem,
   UpdateProjectInput,
   UpsertAreaRecordInput,
+  UserSnapshot,
 } from '../src/shared/types.ts';
+import { DEFAULT_USER_COLOR, DEFAULT_USER_ICON } from '../src/shared/users.ts';
 
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -36,6 +38,10 @@ interface AreaRecordRow {
   color: string | null;
   updated_at: string;
   memo: string;
+  updated_by_id: string | null;
+  updated_by_name: string | null;
+  updated_by_icon: string | null;
+  updated_by_color: string | null;
 }
 
 interface AreaTodoRow {
@@ -45,6 +51,10 @@ interface AreaTodoRow {
   completed: number;
   memo: string;
   sort_order: number;
+  completed_by_id: string | null;
+  completed_by_name: string | null;
+  completed_by_icon: string | null;
+  completed_by_color: string | null;
 }
 
 export type AreaMutationResult =
@@ -131,6 +141,35 @@ function ensureSchema(db: DatabaseSync): void {
   const todoColNames = new Set(todoCols.map((c) => c.name));
   if (!todoColNames.has('memo')) {
     db.exec("ALTER TABLE area_todos ADD COLUMN memo TEXT NOT NULL DEFAULT '';");
+  }
+  if (!todoColNames.has('completed_by_id')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN completed_by_id TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('completed_by_name')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN completed_by_name TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('completed_by_icon')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN completed_by_icon TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('completed_by_color')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN completed_by_color TEXT DEFAULT NULL;');
+  }
+
+  const recordCols = db.prepare('PRAGMA table_info(area_records)').all() as Array<{
+    name: string;
+  }>;
+  const recordColNames = new Set(recordCols.map((c) => c.name));
+  if (!recordColNames.has('updated_by_id')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN updated_by_id TEXT DEFAULT NULL;');
+  }
+  if (!recordColNames.has('updated_by_name')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN updated_by_name TEXT DEFAULT NULL;');
+  }
+  if (!recordColNames.has('updated_by_icon')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN updated_by_icon TEXT DEFAULT NULL;');
+  }
+  if (!recordColNames.has('updated_by_color')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN updated_by_color TEXT DEFAULT NULL;');
   }
 
   if (tableExists(db, 'prefecture_records')) {
@@ -221,6 +260,24 @@ function readProjectSummaryFromDb(db: DatabaseSync): ProjectSummary | null {
   };
 }
 
+function buildUserSnapshot(
+  id: string | null | undefined,
+  name: string | null | undefined,
+  icon: string | null | undefined,
+  color: string | null | undefined
+): UserSnapshot | null {
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  if (!trimmedName) {
+    return null;
+  }
+  return {
+    id: id ?? null,
+    name: trimmedName,
+    icon: icon && icon.trim() ? icon.trim() : DEFAULT_USER_ICON,
+    color: color && isValidHexColor(color) ? color : DEFAULT_USER_COLOR,
+  };
+}
+
 function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
   const summary = readProjectSummaryFromDb(db);
   if (!summary) {
@@ -229,13 +286,17 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
 
   const recordRows = db
     .prepare(
-      'SELECT area_code, area_name, manual_completed, color, updated_at, memo FROM area_records ORDER BY area_code ASC'
+      `SELECT area_code, area_name, manual_completed, color, updated_at, memo,
+              updated_by_id, updated_by_name, updated_by_icon, updated_by_color
+       FROM area_records ORDER BY area_code ASC`
     )
     .all() as unknown as AreaRecordRow[];
 
   const todoRows = db
     .prepare(
-      'SELECT id, area_code, title, completed, memo, sort_order FROM area_todos ORDER BY area_code ASC, sort_order ASC'
+      `SELECT id, area_code, title, completed, memo, sort_order,
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+       FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
 
@@ -251,6 +312,12 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       title: todo.title,
       completed: Boolean(todo.completed),
       memo: todo.memo ?? '',
+      completedBy: buildUserSnapshot(
+        todo.completed_by_id,
+        todo.completed_by_name,
+        todo.completed_by_icon,
+        todo.completed_by_color
+      ),
     });
   }
 
@@ -269,6 +336,12 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       color: row.color ?? null,
       updatedAt: row.updated_at,
       memo: row.memo,
+      updatedBy: buildUserSnapshot(
+        row.updated_by_id,
+        row.updated_by_name,
+        row.updated_by_icon,
+        row.updated_by_color
+      ),
       todos,
     };
   }
@@ -285,10 +358,14 @@ function applyAreaSettings(
   areaSettings: Record<string, AreaSettingInput>
 ): void {
   const selectRecord = db.prepare(
-    'SELECT area_code, area_name, manual_completed, color, updated_at, memo FROM area_records WHERE area_code = ?'
+    `SELECT area_code, area_name, manual_completed, color, updated_at, memo,
+            updated_by_id, updated_by_name, updated_by_icon, updated_by_color
+     FROM area_records WHERE area_code = ?`
   );
   const selectTodos = db.prepare(
-    'SELECT id, area_code, title, completed, memo, sort_order FROM area_todos WHERE area_code = ? ORDER BY sort_order ASC'
+    `SELECT id, area_code, title, completed, memo, sort_order,
+            completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+     FROM area_todos WHERE area_code = ? ORDER BY sort_order ASC`
   );
   const selectOtherTodoIds = db.prepare(
     'SELECT id FROM area_todos WHERE area_code != ?'
@@ -306,8 +383,10 @@ function applyAreaSettings(
   const deleteAreaRecordStmt = db.prepare('DELETE FROM area_records WHERE area_code = ?');
   const deleteAreaTodosStmt = db.prepare('DELETE FROM area_todos WHERE area_code = ?');
   const insertTodoStmt = db.prepare(
-    `INSERT INTO area_todos (id, area_code, title, completed, memo, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO area_todos (
+       id, area_code, title, completed, memo, sort_order,
+       completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   for (const [areaCode, setting] of Object.entries(areaSettings)) {
@@ -326,7 +405,16 @@ function applyAreaSettings(
           : null
         : existingRow?.color ?? null;
 
-    let nextTodos: Array<{ id: string; title: string; completed: number; memo: string }>;
+    let nextTodos: Array<{
+      id: string;
+      title: string;
+      completed: number;
+      memo: string;
+      completedById: string | null;
+      completedByName: string | null;
+      completedByIcon: string | null;
+      completedByColor: string | null;
+    }>;
     if (setting.todos !== undefined) {
       const otherIds = new Set(
         (selectOtherTodoIds.all(area.code) as Array<{ id: string }>).map((row) => row.id)
@@ -364,6 +452,10 @@ function applyAreaSettings(
           title: trimmedTitle,
           completed,
           memo,
+          completedById: matched ? matched.completed_by_id ?? null : null,
+          completedByName: matched ? matched.completed_by_name ?? null : null,
+          completedByIcon: matched ? matched.completed_by_icon ?? null : null,
+          completedByColor: matched ? matched.completed_by_color ?? null : null,
         };
       });
     } else {
@@ -372,6 +464,10 @@ function applyAreaSettings(
         title: t.title,
         completed: t.completed,
         memo: t.memo ?? '',
+        completedById: t.completed_by_id ?? null,
+        completedByName: t.completed_by_name ?? null,
+        completedByIcon: t.completed_by_icon ?? null,
+        completedByColor: t.completed_by_color ?? null,
       }));
     }
 
@@ -416,7 +512,11 @@ function applyAreaSettings(
           todo.title,
           todo.completed,
           todo.memo,
-          index
+          index,
+          todo.completedById,
+          todo.completedByName,
+          todo.completedByIcon,
+          todo.completedByColor
         );
       });
     }
@@ -603,15 +703,45 @@ export function upsertAreaRecord(
       const now = new Date().toISOString();
       const updatedAt = input.updatedAt.trim();
       const memo = input.memo ?? '';
-      const existingColorRow = db
-        .prepare('SELECT color FROM area_records WHERE area_code = ?')
-        .get(area.code) as { color: string | null } | undefined;
+      const existingRow = db
+        .prepare(
+          'SELECT color, updated_by_id, updated_by_name, updated_by_icon, updated_by_color FROM area_records WHERE area_code = ?'
+        )
+        .get(area.code) as
+        | {
+            color: string | null;
+            updated_by_id: string | null;
+            updated_by_name: string | null;
+            updated_by_icon: string | null;
+            updated_by_color: string | null;
+          }
+        | undefined;
       const color =
         input.color === undefined
-          ? existingColorRow?.color ?? null
+          ? existingRow?.color ?? null
           : isValidHexColor(input.color)
           ? input.color
           : null;
+
+      let updatedBy: UserSnapshot | null;
+      if (input.updatedBy === undefined) {
+        updatedBy = buildUserSnapshot(
+          existingRow?.updated_by_id,
+          existingRow?.updated_by_name,
+          existingRow?.updated_by_icon,
+          existingRow?.updated_by_color
+        );
+      } else if (input.updatedBy === null) {
+        updatedBy = null;
+      } else {
+        updatedBy = buildUserSnapshot(
+          input.updatedBy.id,
+          input.updatedBy.name,
+          input.updatedBy.icon,
+          input.updatedBy.color
+        );
+      }
+
       const hasTodosInput = Array.isArray(input.todos);
       const todos = hasTodosInput ? input.todos! : [];
 
@@ -625,31 +755,64 @@ export function upsertAreaRecord(
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(
-          `INSERT INTO area_records (area_code, area_name, manual_completed, color, updated_at, memo)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO area_records (
+             area_code, area_name, manual_completed, color, updated_at, memo,
+             updated_by_id, updated_by_name, updated_by_icon, updated_by_color
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(area_code) DO UPDATE SET
              area_name = excluded.area_name,
              manual_completed = excluded.manual_completed,
              color = excluded.color,
              updated_at = excluded.updated_at,
-             memo = excluded.memo`
-        ).run(area.code, area.name, manualCompleted, color, updatedAt, memo);
+             memo = excluded.memo,
+             updated_by_id = excluded.updated_by_id,
+             updated_by_name = excluded.updated_by_name,
+             updated_by_icon = excluded.updated_by_icon,
+             updated_by_color = excluded.updated_by_color`
+        ).run(
+          area.code,
+          area.name,
+          manualCompleted,
+          color,
+          updatedAt,
+          memo,
+          updatedBy?.id ?? null,
+          updatedBy?.name ?? null,
+          updatedBy?.icon ?? null,
+          updatedBy?.color ?? null
+        );
 
         if (hasTodosInput) {
           db.prepare('DELETE FROM area_todos WHERE area_code = ?').run(area.code);
           const insertTodo = db.prepare(
-            `INSERT INTO area_todos (id, area_code, title, completed, memo, sort_order)
-             VALUES (?, ?, ?, ?, ?, ?)`
+            `INSERT INTO area_todos (
+               id, area_code, title, completed, memo, sort_order,
+               completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
+            const completedBy = todo.completed
+              ? buildUserSnapshot(
+                  todo.completedBy?.id,
+                  todo.completedBy?.name,
+                  todo.completedBy?.icon,
+                  todo.completedBy?.color
+                )
+              : null;
             insertTodo.run(
               todoId,
               area.code,
               todo.title.trim(),
               todo.completed ? 1 : 0,
               todo.memo ?? '',
-              index
+              index,
+              completedBy?.id ?? null,
+              completedBy?.name ?? null,
+              completedBy?.icon ?? null,
+              completedBy?.color ?? null
             );
           });
         }
@@ -716,10 +879,16 @@ export function deleteAreaRecord(
       try {
         if (hasAreaSettings) {
           db.prepare(
-            "UPDATE area_records SET manual_completed = 0, updated_at = '', memo = '' WHERE area_code = ?"
+            `UPDATE area_records
+             SET manual_completed = 0, updated_at = '', memo = '',
+                 updated_by_id = NULL, updated_by_name = NULL, updated_by_icon = NULL, updated_by_color = NULL
+             WHERE area_code = ?`
           ).run(area.code);
           db.prepare(
-            "UPDATE area_todos SET completed = 0, memo = '' WHERE area_code = ?"
+            `UPDATE area_todos
+             SET completed = 0, memo = '',
+                 completed_by_id = NULL, completed_by_name = NULL, completed_by_icon = NULL, completed_by_color = NULL
+             WHERE area_code = ?`
           ).run(area.code);
         } else {
           db.prepare('DELETE FROM area_records WHERE area_code = ?').run(area.code);
