@@ -20,6 +20,7 @@ import {
 import { AreaDialog } from '../components/AreaDialog.tsx';
 import { AreaTooltip } from '../components/AreaTooltip.tsx';
 import { JapanMap } from '../components/JapanMap.tsx';
+import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
 import {
   getAreaByCode,
@@ -42,6 +43,7 @@ export function ProjectMapPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedAreaCode, setSelectedAreaCode] = useState<string | null>(null);
+  const [muniMapAreaCode, setMuniMapAreaCode] = useState<string | null>(null);
   const [dialogSubmitting, setDialogSubmitting] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
@@ -103,6 +105,25 @@ export function ProjectMapPage() {
       const updated = await saveAreaRecord(project.id, areaCode, input);
       setProject(updated);
       setSelectedAreaCode(null);
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : '保存に失敗しました');
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const handleSaveRecordFromMuniMap = async (
+    areaCode: string,
+    input: UpsertAreaRecordInput
+  ) => {
+    if (!project) {
+      return;
+    }
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      const updated = await saveAreaRecord(project.id, areaCode, input);
+      setProject(updated);
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : '保存に失敗しました');
     } finally {
@@ -203,6 +224,10 @@ export function ProjectMapPage() {
   const selectedArea = selectedAreaCode
     ? getAreaByCode(project.mapType, selectedAreaCode) ?? null
     : null;
+  const muniMapArea =
+    project.mapType === 'japan' && muniMapAreaCode
+      ? getAreaByCode('japan', muniMapAreaCode) ?? null
+      : null;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -474,6 +499,31 @@ export function ProjectMapPage() {
         onReset={handleResetRecord}
         onOpenAreaSettings={(code) => {
           setSelectedAreaCode(null);
+          handleOpenProjectSettings('areas', code);
+        }}
+        onOpenMunicipalityMap={(code) => {
+          setDialogError(null);
+          setSelectedAreaCode(null);
+          setMuniMapAreaCode(code);
+        }}
+      />
+
+      <MunicipalityMapDialog
+        area={muniMapArea}
+        record={muniMapAreaCode ? project.records[muniMapAreaCode] : undefined}
+        accentColor={project.color}
+        isSubmitting={dialogSubmitting}
+        errorMessage={dialogError}
+        onBackToAreaDialog={() => {
+          if (muniMapAreaCode) {
+            setSelectedAreaCode(muniMapAreaCode);
+          }
+          setMuniMapAreaCode(null);
+        }}
+        onClose={() => setMuniMapAreaCode(null)}
+        onSaveArea={handleSaveRecordFromMuniMap}
+        onOpenAreaSettings={(code) => {
+          setMuniMapAreaCode(null);
           handleOpenProjectSettings('areas', code);
         }}
       />

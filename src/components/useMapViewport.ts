@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useRef,
   useState,
   type MouseEvent,
@@ -57,10 +58,10 @@ export function useMapViewport({
     });
   };
 
-  const handleResetView = () => {
+  const handleResetView = useCallback(() => {
     setZoom(minZoom);
     setPan({ x: 0, y: 0 });
-  };
+  }, [minZoom]);
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     event.preventDefault();

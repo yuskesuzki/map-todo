@@ -4,6 +4,7 @@ import {
   Check,
   CheckSquare,
   ListTodo,
+  MapPin,
   MessageSquare,
   RotateCcw,
   Search,
@@ -34,6 +35,7 @@ interface AreaDialogProps {
   onSave: (areaCode: string, input: UpsertAreaRecordInput) => Promise<void>;
   onReset: (areaCode: string) => Promise<void>;
   onOpenAreaSettings?: (areaCode: string) => void;
+  onOpenMunicipalityMap?: (areaCode: string) => void;
 }
 
 export function AreaDialog({
@@ -47,6 +49,7 @@ export function AreaDialog({
   onSave,
   onReset,
   onOpenAreaSettings,
+  onOpenMunicipalityMap,
 }: AreaDialogProps) {
   const [updatedAt, setUpdatedAt] = useState('');
   const [memo, setMemo] = useState('');
@@ -217,7 +220,18 @@ export function AreaDialog({
             </div>
             <p className="mt-1 text-xs text-slate-500">{area.region}</p>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {mapType === 'japan' && onOpenMunicipalityMap && (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => onOpenMunicipalityMap(area.code)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                市区町村マップ
+              </button>
+            )}
             {onOpenAreaSettings && (
               <button
                 type="button"

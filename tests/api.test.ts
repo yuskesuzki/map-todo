@@ -87,7 +87,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     // 3. Partial ToDo completion for prefecture 14 (Kanagawa) using municipality presets
     const kanagawaCities = JAPAN_MUNICIPALITIES_BY_PREF['14'];
     expect(kanagawaCities.length).toBeGreaterThan(10);
-    expect(kanagawaCities).toContain('横浜市');
+    expect(kanagawaCities).toContain('横浜市鶴見区');
     expect(kanagawaCities).toContain('鎌倉市');
 
     const partialRes = await app.request(`/api/projects/${project.id}/areas/14`, {
@@ -99,7 +99,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         color: null,
         manualCompleted: false,
         todos: [
-          { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+          { id: 't1', title: '横浜市鶴見区', completed: true, memo: '駅周辺を調査' },
           { id: 't2', title: '鎌倉市', completed: false },
         ],
       }),
@@ -111,7 +111,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(afterPartial.isTargetAchieved).toBe(false);
     expect(afterPartial.records['14'].isCompleted).toBe(false);
     expect(afterPartial.records['14'].todos).toEqual([
-      { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+      { id: 't1', title: '横浜市鶴見区', completed: true, memo: '駅周辺を調査' },
       { id: 't2', title: '鎌倉市', completed: false, memo: '' },
     ]);
 
@@ -125,7 +125,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         color: null,
         manualCompleted: false,
         todos: [
-          { id: 't1', title: '横浜市', completed: true, memo: '駅周辺を調査' },
+          { id: 't1', title: '横浜市鶴見区', completed: true, memo: '駅周辺を調査' },
           { id: 't2', title: '鎌倉市', completed: true, memo: '小町通り確認済み' },
         ],
       }),
@@ -774,5 +774,41 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(blendHexWithWhite('#000000', 0)).toBe('#ffffff');
     expect(blendHexWithWhite('#000000', 0.5)).toBe('#808080');
     expect(blendHexWithWhite('#ef4444', 1)).toBe('#ef4444');
+  });
+
+  it('has matching municipality polygon JSON files for all 47 prefectures', () => {
+    const muniDir = path.resolve(process.cwd(), 'src/data/municipalities');
+    for (let prefNum = 1; prefNum <= 47; prefNum++) {
+      const code = String(prefNum);
+      const jsonPath = path.join(muniDir, `${code}.json`);
+      expect(fs.existsSync(jsonPath)).toBe(true);
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+        prefCode: string;
+        municipalities: Array<{ code: string; name: string; paths: string[] }>;
+      };
+      expect(data.prefCode).toBe(code);
+      expect(data.municipalities.length).toBeGreaterThan(0);
+
+      const polygonNames = new Set(data.municipalities.map((m) => m.name));
+      for (const name of JAPAN_MUNICIPALITIES_BY_PREF[code]) {
+        expect(polygonNames.has(name)).toBe(true);
+      }
+    }
+
+    for (const splitCode of ['13', '46', '47']) {
+      const splitData = JSON.parse(
+        fs.readFileSync(path.join(muniDir, `${splitCode}.json`), 'utf8')
+      ) as {
+        municipalities: Array<{ code: string }>;
+        views?: Array<{ id: string; municipalities: Array<{ code: string }> }>;
+      };
+      expect(splitData.views?.map((v) => v.id)).toEqual(['mainland', 'islands', 'all']);
+      const mainland = splitData.views![0].municipalities;
+      const islands = splitData.views![1].municipalities;
+      const all = splitData.views![2].municipalities;
+      expect(mainland.length).toBeGreaterThan(0);
+      expect(islands.length).toBeGreaterThan(0);
+      expect(mainland.length + islands.length).toBe(all.length);
+    }
   });
 });
