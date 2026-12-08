@@ -1,3 +1,7 @@
+import {
+  JAPAN_MAP_MAINLAND_PROJECTION,
+  JAPAN_MAP_OKINAWA_PROJECTION,
+} from '../data/japanMapData.ts';
 import type { MunicipalityProjection } from '../data/municipalities/loader.ts';
 import type { GisFeature, GisGeometryType } from './types.ts';
 
@@ -41,31 +45,19 @@ export function projectWorldPoint([lon, lat]: LonLat): [number, number] {
   return [(x / 2.74) * 580 + 600, 300 - (y / 1.43) * 285];
 }
 
-// Calibrated affine transforms into JapanMap's inner <g> coordinate space
-const JAPAN_MAINLAND_TRANSFORM = {
-  sx: 50.066916959979835,
-  sy: 49.41406280448855,
-  ox: -6377.283584825374,
-  oy: 2543.716107418971,
-};
-
-const JAPAN_OKINAWA_TRANSFORM = {
-  sx: 36.793477480010026,
-  sy: 30.197024610537806,
-  ox: -4471.165154344273,
-  oy: 1070.4099271379398,
-};
-
 function isOkinawaArea(lon: number, lat: number): boolean {
   return lat < 28.0 && lon < 132.0;
 }
 
 export function projectJapanPoint([lon, lat]: LonLat): [number, number] {
+  const proj = isOkinawaArea(lon, lat)
+    ? JAPAN_MAP_OKINAWA_PROJECTION
+    : JAPAN_MAP_MAINLAND_PROJECTION;
   const my = -mercatorYDeg(lat);
-  const t = isOkinawaArea(lon, lat)
-    ? JAPAN_OKINAWA_TRANSFORM
-    : JAPAN_MAINLAND_TRANSFORM;
-  return [lon * t.sx + t.ox, my * t.sy + t.oy];
+  return [
+    proj.offsetX + (lon - proj.minX) * proj.scale,
+    proj.offsetY + (my - proj.minY) * proj.scale,
+  ];
 }
 
 export function projectMunicipalityPoint(

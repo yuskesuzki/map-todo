@@ -122,125 +122,124 @@ export function JapanMap({
             className="h-full max-h-[680px] w-full max-w-[760px]"
             aria-label="日本全国47都道府県白地図"
           >
-            <g transform="matrix(1.028807, 0, 0, 1.028807, -47.544239, -28.806583)">
-              {/* Okinawa inset frame */}
-              <rect
-                x="46"
-                y="109"
-                width="260"
-                height="271"
-                rx="12"
-                fill="#ffffff"
-                fillOpacity="0.45"
-                stroke="none"
-              />
-              <polyline
-                points="46.213,380.162 277.337,380.162 582.351,109.378"
-                fill="none"
-                stroke="#94a3b8"
-                strokeWidth="3"
-                strokeDasharray="6 4"
-                strokeLinejoin="round"
-              />
+            {/* Okinawa inset frame */}
+            <rect
+              x="46"
+              y="109"
+              width="260"
+              height="271"
+              rx="12"
+              fill="#ffffff"
+              fillOpacity="0.45"
+              stroke="none"
+            />
+            <polyline
+              points="46,380 280,380 420,240"
+              fill="none"
+              stroke="#94a3b8"
+              strokeWidth="2.5"
+              strokeDasharray="6 4"
+              strokeLinejoin="round"
+            />
 
-              <g transform="matrix(1, 0, 0, 1, 6, 18)">
-                {JAPAN_MAP_PREFECTURES.map((pref) => {
-                  const code = String(pref.code);
-                  const record = records[code];
-                  const intensity = getAreaFillIntensity(record);
-                  const hasColor = intensity > 0;
-                  const isHighlighted = highlightedAreaCode === code;
-                  const baseFillColor = record?.color ?? accentColor;
-                  const blendedFill = hasColor
-                    ? blendHexWithWhite(baseFillColor, intensity)
-                    : '#ffffff';
+            <g>
+              {JAPAN_MAP_PREFECTURES.map((pref) => {
+                const code = String(pref.code);
+                const record = records[code];
+                const intensity = getAreaFillIntensity(record);
+                const hasColor = intensity > 0;
+                const isHighlighted = highlightedAreaCode === code;
+                const baseFillColor = record?.color ?? accentColor;
+                const blendedFill = hasColor
+                  ? blendHexWithWhite(baseFillColor, intensity)
+                  : '#ffffff';
 
-                  const fill = hasColor
-                    ? blendedFill
-                    : isHighlighted
-                    ? '#e2e8f0'
-                    : '#ffffff';
+                const fill = hasColor
+                  ? blendedFill
+                  : isHighlighted
+                  ? '#e2e8f0'
+                  : '#ffffff';
 
-                  const stroke = isHighlighted ? '#0f172a' : '#475569';
-                  const strokeWidth = isHighlighted ? 2.2 : 1.1;
+                const stroke = isHighlighted ? '#0f172a' : '#475569';
+                const strokeWidth = isHighlighted ? 2.0 : 1.0;
 
-                  return (
-                    <g
-                      key={code}
-                      data-code={code}
-                      transform={pref.transform}
-                      fill={fill}
-                      fillOpacity={hasColor && isHighlighted ? 0.84 : 1}
-                      fillRule="nonzero"
-                      stroke={stroke}
-                      strokeWidth={strokeWidth}
-                      strokeLinejoin="round"
-                      className="prefecture-shape cursor-pointer"
-                      onClick={() => wrapClick(onSelectArea, code)}
-                      onMouseEnter={(e) => wrapHover(onHoverArea, code, e)}
-                      onMouseMove={(e) => wrapHover(onHoverArea, code, e)}
-                      onMouseLeave={(e) => wrapHover(onHoverArea, null, e)}
-                    >
-                      {pref.code === 47 && (
-                        <>
-                          {/* Wider invisible hit target for Okinawa islands */}
-                          {pref.polygons.map((points, idx) => (
-                            <polygon
-                              key={`hit-poly-${idx}`}
-                              points={points}
-                              fill="transparent"
-                              stroke="transparent"
-                              strokeWidth={18}
-                            />
-                          ))}
-                          {/* Clickable inset badge inside Okinawa group */}
-                          <rect
-                            x="6"
-                            y="-40"
-                            width="74"
-                            height="28"
-                            rx="6"
-                            fill={hasColor ? blendedFill : '#ffffff'}
-                            stroke={isHighlighted ? '#0f172a' : '#64748b'}
-                            strokeWidth={isHighlighted ? 2 : 1.2}
+                return (
+                  <g
+                    key={code}
+                    data-code={code}
+                    transform={pref.transform || undefined}
+                    fill={fill}
+                    fillOpacity={hasColor && isHighlighted ? 0.84 : 1}
+                    fillRule="evenodd"
+                    stroke={stroke}
+                    strokeWidth={strokeWidth}
+                    strokeLinejoin="round"
+                    className="prefecture-shape cursor-pointer"
+                    onClick={() => wrapClick(onSelectArea, code)}
+                    onMouseEnter={(e) => wrapHover(onHoverArea, code, e)}
+                    onMouseMove={(e) => wrapHover(onHoverArea, code, e)}
+                    onMouseLeave={(e) => wrapHover(onHoverArea, null, e)}
+                  >
+                    {pref.code === 47 && (
+                      <>
+                        {/* Wider invisible hit target for Okinawa islands */}
+                        {pref.paths.map((d, idx) => (
+                          <path
+                            key={`hit-path-${idx}`}
+                            d={d}
+                            fill="transparent"
+                            stroke="transparent"
+                            strokeWidth={18}
                           />
-                          <text
-                            x="43"
-                            y="-21"
-                            textAnchor="middle"
-                            fontSize="14"
-                            fontWeight="700"
-                            fill={hasColor ? getContrastingTextColor(blendedFill) : '#334155'}
-                            stroke="none"
-                          >
-                            沖縄県
-                          </text>
-                        </>
-                      )}
+                        ))}
+                        {/* Clickable inset badge inside Okinawa frame */}
+                        <rect
+                          x="58"
+                          y="120"
+                          width="74"
+                          height="28"
+                          rx="6"
+                          fill={hasColor ? blendedFill : '#ffffff'}
+                          stroke={isHighlighted ? '#0f172a' : '#64748b'}
+                          strokeWidth={isHighlighted ? 2 : 1.2}
+                        />
+                        <text
+                          x="95"
+                          y="139"
+                          textAnchor="middle"
+                          fontSize="14"
+                          fontWeight="700"
+                          fill={hasColor ? getContrastingTextColor(blendedFill) : '#334155'}
+                          stroke="none"
+                        >
+                          沖縄県
+                        </text>
+                      </>
+                    )}
 
-                      {pref.polygons.map((points, idx) => (
-                        <polygon key={`poly-${idx}`} points={points} />
-                      ))}
-                      {pref.paths.map((d, idx) => (
-                        <path key={`path-${idx}`} d={d} />
-                      ))}
-                    </g>
-                  );
-                })}
-              </g>
-              {gisLayers.length > 0 && (
-                <GisOverlayLayer
-                  layers={gisLayers}
-                  projector={projectJapanPoint}
-                  zoom={zoom}
-                  baseStrokeWidth={2}
-                  basePointRadius={6}
-                  baseFontSize={11}
-                  selectedFeatureKey={selectedGisFeatureKey}
-                  onSelectFeature={onSelectGisFeature}
-                />
-              )}
+                    {pref.polygons.map((points, idx) => (
+                      <polygon key={`poly-${idx}`} points={points} />
+                    ))}
+                    {pref.paths.map((d, idx) => (
+                      <path key={`path-${idx}`} d={d} />
+                    ))}
+                  </g>
+                );
+              })}
             </g>
+
+            {gisLayers.length > 0 && (
+              <GisOverlayLayer
+                layers={gisLayers}
+                projector={projectJapanPoint}
+                zoom={zoom}
+                baseStrokeWidth={2}
+                basePointRadius={6}
+                baseFontSize={11}
+                selectedFeatureKey={selectedGisFeatureKey}
+                onSelectFeature={onSelectGisFeature}
+              />
+            )}
           </svg>
         </div>
       </div>
