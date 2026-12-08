@@ -8,11 +8,15 @@ import { isValidDateString } from '../src/shared/datetime.ts';
 import type {
   AreaRecord,
   AreaSettingInput,
+  CreateGisLayerInput,
   CreateProjectInput,
+  GisFeature,
+  GisLayer,
   MapType,
   ProjectDetail,
   ProjectSummary,
   TodoItem,
+  UpdateGisLayerInput,
   UpdateProjectInput,
   UpsertAreaRecordInput,
   UserSnapshot,
@@ -127,6 +131,18 @@ function ensureSchema(db: DatabaseSync): void {
       FOREIGN KEY (area_code) REFERENCES area_records(area_code) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_area_todos_area_code ON area_todos(area_code, sort_order);
+    CREATE TABLE IF NOT EXISTS gis_layers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT '#ef4444',
+      opacity REAL NOT NULL DEFAULT 0.7,
+      visible INTEGER NOT NULL DEFAULT 1,
+      show_labels INTEGER NOT NULL DEFAULT 0,
+      label_property TEXT NOT NULL DEFAULT 'name',
+      features_json TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const metaCols = db.prepare('PRAGMA table_info(project_meta)').all() as Array<{
@@ -384,9 +400,50 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
     };
   }
 
+  const gisRows = db
+    .prepare(
+      `SELECT id, name, color, opacity, visible, show_labels, label_property, features_json, created_at
+       FROM gis_layers ORDER BY sort_order ASC, created_at ASC`
+    )
+    .all() as Array<{
+    id: string;
+    name: string;
+    color: string;
+    opacity: number;
+    visible: number;
+    show_labels: number;
+    label_property: string;
+    features_json: string;
+    created_at: string;
+  }>;
+
+  const gisLayers: GisLayer[] = gisRows.map((row) => {
+    let features: GisFeature[] = [];
+    try {
+      const parsed = JSON.parse(row.features_json);
+      if (Array.isArray(parsed)) {
+        features = parsed as GisFeature[];
+      }
+    } catch {
+      features = [];
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      color: row.color,
+      opacity: Number(row.opacity),
+      visible: Boolean(row.visible),
+      showLabels: Boolean(row.show_labels),
+      labelProperty: row.label_property ?? 'name',
+      features,
+      createdAt: row.created_at,
+    };
+  });
+
   return {
     ...summary,
     records,
+    gisLayers,
   };
 }
 
@@ -1076,4 +1133,222 @@ export function deleteProject(dataDir: string, projectId: string): boolean {
   fs.rmSync(`${dbPath}-wal`, { force: true });
   fs.rmSync(`${dbPath}-shm`, { force: true });
   return true;
+}
+
+export type GisMutationResult =
+  | { status: 'ok'; project: ProjectDetail }
+  | { status: 'not_found' };
+
+export function createGisLayer(
+  dataDir: string,
+  projectId: string,
+  input: CreateGisLayerInput
+): GisMutationResult {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) {
+        return { status: 'not_found' };
+      }
+
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const name = input.name.trim().slice(0, 100);
+      const color = isValidHexColor(input.color) ? input.color : '#ef4444';
+      const opacity =
+        typeof input.opacity === 'number' && Number.isFinite(input.opacity)
+          ? Math.min(1, Math.max(0.1, input.opacity))
+          : 0.75;
+      const visible = input.visible === false ? 0 : 1;
+      const showLabels = input.showLabels ? 1 : 0;
+      const labelProperty = (input.labelProperty ?? 'name').trim().slice(0, 100);
+      const featuresJson = JSON.stringify(input.features);
+
+      const maxOrderRow = db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM gis_layers')
+        .get() as { max_order: number };
+      const sortOrder = Number(maxOrderRow?.max_order ?? -1) + 1;
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `INSERT INTO gis_layers (
+             id, name, color, opacity, visible, show_labels, label_property,
+             features_json, sort_order, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          id,
+          name,
+          color,
+          opacity,
+          visible,
+          showLabels,
+          labelProperty,
+          featuresJson,
+          sortOrder,
+          now
+        );
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
+}
+
+export function updateGisLayer(
+  dataDir: string,
+  projectId: string,
+  layerId: string,
+  input: UpdateGisLayerInput
+): GisMutationResult {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      const existing = db
+        .prepare(
+          'SELECT id, name, color, opacity, visible, show_labels, label_property FROM gis_layers WHERE id = ?'
+        )
+        .get(layerId) as
+        | {
+            id: string;
+            name: string;
+            color: string;
+            opacity: number;
+            visible: number;
+            show_labels: number;
+            label_property: string;
+          }
+        | undefined;
+      if (!meta || !existing) {
+        return { status: 'not_found' };
+      }
+
+      const nextName =
+        input.name !== undefined ? input.name.trim().slice(0, 100) : existing.name;
+      const nextColor =
+        input.color !== undefined && isValidHexColor(input.color)
+          ? input.color
+          : existing.color;
+      const nextOpacity =
+        input.opacity !== undefined && Number.isFinite(input.opacity)
+          ? Math.min(1, Math.max(0.1, input.opacity))
+          : existing.opacity;
+      const nextVisible =
+        input.visible !== undefined ? (input.visible ? 1 : 0) : existing.visible;
+      const nextShowLabels =
+        input.showLabels !== undefined
+          ? input.showLabels
+            ? 1
+            : 0
+          : existing.show_labels;
+      const nextLabelProperty =
+        input.labelProperty !== undefined
+          ? input.labelProperty.trim().slice(0, 100)
+          : existing.label_property;
+      const now = new Date().toISOString();
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `UPDATE gis_layers
+           SET name = ?, color = ?, opacity = ?, visible = ?, show_labels = ?, label_property = ?
+           WHERE id = ?`
+        ).run(
+          nextName,
+          nextColor,
+          nextOpacity,
+          nextVisible,
+          nextShowLabels,
+          nextLabelProperty,
+          layerId
+        );
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
+}
+
+export function deleteGisLayer(
+  dataDir: string,
+  projectId: string,
+  layerId: string
+): GisMutationResult {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) {
+        return { status: 'not_found' };
+      }
+
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db.prepare('DELETE FROM gis_layers WHERE id = ?').run(layerId);
+        if (info.changes === 0) {
+          db.exec('ROLLBACK');
+          return { status: 'not_found' };
+        }
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
 }

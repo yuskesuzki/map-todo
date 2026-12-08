@@ -6,6 +6,7 @@ import {
   Circle,
   Clock,
   Globe,
+  Layers,
   Map as MapIcon,
   Search,
   Settings,
@@ -21,6 +22,9 @@ import {
 } from '../api/client.ts';
 import { AreaDialog } from '../components/AreaDialog.tsx';
 import { AreaTooltip } from '../components/AreaTooltip.tsx';
+import { GisFeaturePopup } from '../components/GisFeaturePopup.tsx';
+import { GisLayerPanel } from '../components/GisLayerPanel.tsx';
+import type { GisFeatureSelection } from '../components/GisOverlayLayer.tsx';
 import { JapanMap } from '../components/JapanMap.tsx';
 import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
@@ -68,6 +72,8 @@ export function ProjectMapPage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'areas'>('general');
   const [settingsInitialAreaCode, setSettingsInitialAreaCode] = useState<string | null>(null);
+  const [gisPanelOpen, setGisPanelOpen] = useState(false);
+  const [selectedGisFeature, setSelectedGisFeature] = useState<GisFeatureSelection | null>(null);
 
   const loadProject = useCallback(async () => {
     if (!id) {
@@ -397,6 +403,20 @@ export function ProjectMapPage() {
 
             <button
               type="button"
+              onClick={() => setGisPanelOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              GISレイヤー
+              {project.gisLayers.length > 0 && (
+                <span className="rounded-full bg-slate-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {project.gisLayers.filter((l) => l.visible).length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => handleOpenProjectSettings('general')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
             >
@@ -439,6 +459,13 @@ export function ProjectMapPage() {
                 records={project.records}
                 accentColor={project.color}
                 highlightedAreaCode={hoveredAreaCode}
+                gisLayers={project.gisLayers}
+                selectedGisFeatureKey={
+                  selectedGisFeature
+                    ? `${selectedGisFeature.layer.id}:${selectedGisFeature.feature.id}`
+                    : null
+                }
+                onSelectGisFeature={setSelectedGisFeature}
                 onSelectArea={handleSelectArea}
                 onHoverArea={handleHoverArea}
               />
@@ -448,6 +475,13 @@ export function ProjectMapPage() {
               records={project.records}
               accentColor={project.color}
               highlightedAreaCode={hoveredAreaCode}
+              gisLayers={project.gisLayers}
+              selectedGisFeatureKey={
+                selectedGisFeature
+                  ? `${selectedGisFeature.layer.id}:${selectedGisFeature.feature.id}`
+                  : null
+              }
+              onSelectGisFeature={setSelectedGisFeature}
               onSelectArea={handleSelectArea}
               onHoverArea={handleHoverArea}
             />
@@ -691,6 +725,14 @@ export function ProjectMapPage() {
         area={muniMapArea}
         record={muniMapAreaCode ? project.records[muniMapAreaCode] : undefined}
         accentColor={project.color}
+        gisLayers={project.gisLayers}
+        selectedGisFeatureKey={
+          selectedGisFeature
+            ? `${selectedGisFeature.layer.id}:${selectedGisFeature.feature.id}`
+            : null
+        }
+        onSelectGisFeature={setSelectedGisFeature}
+        onOpenGisPanel={() => setGisPanelOpen(true)}
         users={users}
         selectedUserId={activeUserId}
         onSelectUserId={setActiveUserId}
@@ -717,6 +759,18 @@ export function ProjectMapPage() {
         initialAreaCode={settingsInitialAreaCode}
         onClose={() => setSettingsOpen(false)}
         onUpdated={(updated) => setProject(updated)}
+      />
+
+      <GisLayerPanel
+        isOpen={gisPanelOpen}
+        project={project}
+        onClose={() => setGisPanelOpen(false)}
+        onProjectUpdated={(updated) => setProject(updated)}
+      />
+
+      <GisFeaturePopup
+        selection={selectedGisFeature}
+        onClose={() => setSelectedGisFeature(null)}
       />
     </div>
   );

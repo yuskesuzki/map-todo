@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Layers,
   MapPin,
   Minus,
   Plus,
@@ -19,14 +20,20 @@ import {
 } from '../data/municipalities/loader.ts';
 import { getContrastingTextColor } from '../shared/colors.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
+import { projectMunicipalityPoint } from '../shared/gis.ts';
 import type {
   AreaInfo,
   AreaRecord,
+  GisLayer,
   MasterUser,
   TodoItem,
   UpsertAreaRecordInput,
   UserSnapshot,
 } from '../shared/types.ts';
+import {
+  GisOverlayLayer,
+  type GisFeatureSelection,
+} from './GisOverlayLayer.tsx';
 import { UserBadge } from './UserBadge.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
@@ -34,6 +41,10 @@ interface MunicipalityMapDialogProps {
   area: AreaInfo | null;
   record?: AreaRecord;
   accentColor: string;
+  gisLayers?: GisLayer[];
+  selectedGisFeatureKey?: string | null;
+  onSelectGisFeature?: (selection: GisFeatureSelection) => void;
+  onOpenGisPanel?: () => void;
   users: MasterUser[];
   selectedUserId: string | null;
   onSelectUserId: (userId: string | null) => void;
@@ -49,6 +60,10 @@ export function MunicipalityMapDialog({
   area,
   record,
   accentColor,
+  gisLayers = [],
+  selectedGisFeatureKey,
+  onSelectGisFeature,
+  onOpenGisPanel,
   users,
   selectedUserId,
   onSelectUserId,
@@ -185,6 +200,7 @@ export function MunicipalityMapDialog({
       id: 'all' as const,
       label: '全体',
       viewBox: mapData.viewBox,
+      projection: mapData.projection,
       neutralPaths: mapData.neutralPaths,
       municipalities: mapData.municipalities,
     };
@@ -350,6 +366,20 @@ export function MunicipalityMapDialog({
 
           {/* Zoom Controls */}
           <div className="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur-sm">
+            {onOpenGisPanel && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenGisPanel}
+                  title="GISレイヤー設定"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  GIS ({gisLayers.filter((l) => l.visible).length})
+                </button>
+                <div className="mx-0.5 h-4 w-px bg-slate-200" />
+              </>
+            )}
             <button
               type="button"
               onClick={() => setShowLabels((prev) => !prev)}
@@ -562,6 +592,19 @@ export function MunicipalityMapDialog({
                         </text>
                       );
                     })}
+
+                  {gisLayers.length > 0 && activeView.projection && (
+                    <GisOverlayLayer
+                      layers={gisLayers}
+                      projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
+                      zoom={zoom}
+                      baseStrokeWidth={1.3}
+                      basePointRadius={4.5}
+                      baseFontSize={8.5}
+                      selectedFeatureKey={selectedGisFeatureKey}
+                      onSelectFeature={onSelectGisFeature}
+                    />
+                  )}
                 </svg>
               </div>
             </div>

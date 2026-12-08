@@ -9,22 +9,27 @@ import {
 } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
 import { isValidDateString } from '../src/shared/datetime.ts';
+import { normalizeGeometry } from '../src/shared/gis.ts';
 import type {
   AreaSettingInput,
   AreaTodoSettingInput,
+  GisFeature,
   MapType,
   UpsertAreaTodoInput,
   UserSnapshot,
 } from '../src/shared/types.ts';
 import { WORLD_COUNTRY_BY_CODE } from '../src/shared/worldCountries.ts';
 import {
+  createGisLayer,
   createProject,
   deleteAreaRecord,
+  deleteGisLayer,
   deleteProject,
   getDefaultDataDir,
   getProject,
   isValidProjectId,
   listProjects,
+  updateGisLayer,
   updateProject,
   upsertAreaRecord,
 } from './db.ts';
@@ -720,6 +725,163 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
     return c.json({ deleted: true, id });
+  });
+
+  app.post('/api/projects/:id/gis-layers', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+
+    let body: {
+      name?: unknown;
+      color?: unknown;
+      opacity?: unknown;
+      visible?: unknown;
+      showLabels?: unknown;
+      labelProperty?: unknown;
+      features?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 100) {
+      return c.json({ error: 'レイヤー名は1〜100文字で入力してください' }, 400);
+    }
+
+    if (body.color !== undefined && !isValidHexColor(body.color)) {
+      return c.json({ error: 'レイヤー配色の形式が不正です' }, 400);
+    }
+
+    if (
+      body.opacity !== undefined &&
+      (typeof body.opacity !== 'number' ||
+        !Number.isFinite(body.opacity) ||
+        body.opacity < 0.1 ||
+        body.opacity > 1)
+    ) {
+      return c.json({ error: '透過度は0.1〜1.0の範囲で指定してください' }, 400);
+    }
+
+    if (!Array.isArray(body.features) || body.features.length === 0) {
+      return c.json({ error: '有効なGeoJSON地物（features）が1件以上必要です' }, 400);
+    }
+
+    const features: GisFeature[] = [];
+    for (let i = 0; i < body.features.length; i++) {
+      const item = body.features[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return c.json({ error: 'GeoJSON地物の形式が不正です' }, 400);
+      }
+      const fObj = item as { id?: unknown; geometry?: unknown; properties?: unknown };
+      const normalizedGeom = normalizeGeometry(fObj.geometry);
+      if (!normalizedGeom) {
+        return c.json({ error: 'サポートされていないまたは不正なジオメトリが含まれています' }, 400);
+      }
+      const props =
+        fObj.properties && typeof fObj.properties === 'object' && !Array.isArray(fObj.properties)
+          ? (fObj.properties as Record<string, unknown>)
+          : {};
+      const featId =
+        typeof fObj.id === 'string' && fObj.id.trim() ? fObj.id.trim() : `feat-${i + 1}`;
+      features.push({
+        id: featId,
+        geometry: normalizedGeom,
+        properties: props,
+      });
+    }
+
+    const result = createGisLayer(dataDir, id, {
+      name,
+      color: typeof body.color === 'string' ? body.color : undefined,
+      opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
+      visible: typeof body.visible === 'boolean' ? body.visible : undefined,
+      showLabels: typeof body.showLabels === 'boolean' ? body.showLabels : undefined,
+      labelProperty:
+        typeof body.labelProperty === 'string' ? body.labelProperty : undefined,
+      features,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project }, 201);
+  });
+
+  app.patch('/api/projects/:id/gis-layers/:layerId', async (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    if (!isValidProjectId(id) || !isValidProjectId(layerId)) {
+      return c.json({ error: 'レイヤーが見つかりません' }, 404);
+    }
+
+    let body: {
+      name?: unknown;
+      color?: unknown;
+      opacity?: unknown;
+      visible?: unknown;
+      showLabels?: unknown;
+      labelProperty?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 100) {
+        return c.json({ error: 'レイヤー名は1〜100文字で入力してください' }, 400);
+      }
+    }
+    if (body.color !== undefined && !isValidHexColor(body.color)) {
+      return c.json({ error: 'レイヤー配色の形式が不正です' }, 400);
+    }
+    if (
+      body.opacity !== undefined &&
+      (typeof body.opacity !== 'number' ||
+        !Number.isFinite(body.opacity) ||
+        body.opacity < 0.1 ||
+        body.opacity > 1)
+    ) {
+      return c.json({ error: '透過度は0.1〜1.0の範囲で指定してください' }, 400);
+    }
+    if (body.visible !== undefined && typeof body.visible !== 'boolean') {
+      return c.json({ error: '表示フラグの形式が不正です' }, 400);
+    }
+    if (body.showLabels !== undefined && typeof body.showLabels !== 'boolean') {
+      return c.json({ error: 'ラベル表示フラグの形式が不正です' }, 400);
+    }
+    if (body.labelProperty !== undefined && typeof body.labelProperty !== 'string') {
+      return c.json({ error: 'ラベル項目名の形式が不正です' }, 400);
+    }
+
+    const result = updateGisLayer(dataDir, id, layerId, {
+      name: typeof body.name === 'string' ? body.name : undefined,
+      color: typeof body.color === 'string' ? body.color : undefined,
+      opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
+      visible: typeof body.visible === 'boolean' ? body.visible : undefined,
+      showLabels: typeof body.showLabels === 'boolean' ? body.showLabels : undefined,
+      labelProperty:
+        typeof body.labelProperty === 'string' ? body.labelProperty : undefined,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
+  });
+
+  app.delete('/api/projects/:id/gis-layers/:layerId', (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    const result = deleteGisLayer(dataDir, id, layerId);
+    if (result.status === 'not_found') {
+      return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
   });
 
   const distDir = path.resolve(process.cwd(), 'dist');

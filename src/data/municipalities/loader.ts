@@ -8,10 +8,19 @@ export interface MunicipalityPolygon {
   paths: string[];
 }
 
+export interface MunicipalityProjection {
+  minX: number;
+  minY: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
 export interface MunicipalityMapView {
   id: 'mainland' | 'islands' | 'all';
   label: string;
   viewBox: string;
+  projection?: MunicipalityProjection;
   neutralPaths: string[];
   municipalities: MunicipalityPolygon[];
 }
@@ -19,6 +28,7 @@ export interface MunicipalityMapView {
 export interface PrefectureMunicipalityMapData {
   prefCode: string;
   viewBox: string;
+  projection?: MunicipalityProjection;
   neutralPaths: string[];
   municipalities: MunicipalityPolygon[];
   views?: MunicipalityMapView[];

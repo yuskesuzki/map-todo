@@ -74,8 +74,57 @@ export interface ProjectSummary {
   updatedAt: string;
 }
 
+export type GisGeometryType =
+  | 'Point'
+  | 'MultiPoint'
+  | 'LineString'
+  | 'MultiLineString'
+  | 'Polygon'
+  | 'MultiPolygon';
+
+export interface GisFeature {
+  id: string;
+  geometry: {
+    type: GisGeometryType;
+    coordinates: unknown;
+  };
+  properties: Record<string, unknown>;
+}
+
+export interface GisLayer {
+  id: string;
+  name: string;
+  color: string;
+  opacity: number;
+  visible: boolean;
+  showLabels: boolean;
+  labelProperty: string;
+  features: GisFeature[];
+  createdAt: string;
+}
+
+export interface CreateGisLayerInput {
+  name: string;
+  color?: string;
+  opacity?: number;
+  visible?: boolean;
+  showLabels?: boolean;
+  labelProperty?: string;
+  features: GisFeature[];
+}
+
+export interface UpdateGisLayerInput {
+  name?: string;
+  color?: string;
+  opacity?: number;
+  visible?: boolean;
+  showLabels?: boolean;
+  labelProperty?: string;
+}
+
 export interface ProjectDetail extends ProjectSummary {
   records: Record<string, AreaRecord>;
+  gisLayers: GisLayer[];
 }
 
 export interface AreaTodoSettingInput {

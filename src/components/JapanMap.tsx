@@ -5,13 +5,21 @@ import {
   getAreaFillIntensity,
   getContrastingTextColor,
 } from '../shared/colors.ts';
-import type { AreaRecord } from '../shared/types.ts';
+import { projectJapanPoint } from '../shared/gis.ts';
+import type { AreaRecord, GisLayer } from '../shared/types.ts';
+import {
+  GisOverlayLayer,
+  type GisFeatureSelection,
+} from './GisOverlayLayer.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
 interface JapanMapProps {
   records: Record<string, AreaRecord>;
   accentColor: string;
   highlightedAreaCode: string | null;
+  gisLayers?: GisLayer[];
+  selectedGisFeatureKey?: string | null;
+  onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onSelectArea: (code: string) => void;
   onHoverArea: (code: string | null, clientX: number, clientY: number) => void;
 }
@@ -20,6 +28,9 @@ export function JapanMap({
   records,
   accentColor,
   highlightedAreaCode,
+  gisLayers = [],
+  selectedGisFeatureKey,
+  onSelectGisFeature,
   onSelectArea,
   onHoverArea,
 }: JapanMapProps) {
@@ -217,6 +228,18 @@ export function JapanMap({
                   );
                 })}
               </g>
+              {gisLayers.length > 0 && (
+                <GisOverlayLayer
+                  layers={gisLayers}
+                  projector={projectJapanPoint}
+                  zoom={zoom}
+                  baseStrokeWidth={2}
+                  basePointRadius={6}
+                  baseFontSize={11}
+                  selectedFeatureKey={selectedGisFeatureKey}
+                  onSelectFeature={onSelectGisFeature}
+                />
+              )}
             </g>
           </svg>
         </div>

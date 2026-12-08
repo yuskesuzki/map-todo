@@ -16,6 +16,16 @@ import {
   getDaysUntilTargetDate,
   isValidDateString,
 } from '../src/shared/datetime.ts';
+import {
+  parseGeoJsonToFeatures,
+  projectFeatureToSvg,
+  projectJapanPoint,
+  projectWorldPoint,
+} from '../src/shared/gis.ts';
+import {
+  buildMergedAreaSettingsForGisTodos,
+  detectAreasForGisLayer,
+} from '../src/shared/gisTodo.ts';
 import type { MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
 import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
 
@@ -1062,5 +1072,196 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(formatCountdownLabel(5)).toBe('あと5日');
     expect(formatCountdownLabel(0)).toBe('あと0日（今日）');
     expect(formatCountdownLabel(-3)).toBe('-3日');
+  });
+
+  it('parses GeoJSON, projects coordinates for Japan/World/Okinawa, and persists GIS layers via API', async () => {
+    const sampleGeoJson = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          id: 'tokyo-sta',
+          properties: { name: '東京駅', category: '駅' },
+          geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+        },
+        {
+          type: 'Feature',
+          properties: { name: '那覇', category: '空港' },
+          geometry: { type: 'Point', coordinates: [127.646, 26.1958] },
+        },
+        {
+          type: 'Feature',
+          properties: { name: 'テスト路線' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [139.7671, 35.6812],
+              [135.5023, 34.6937],
+            ],
+          },
+        },
+      ],
+    });
+
+    const parsed = parseGeoJsonToFeatures(sampleGeoJson);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.features).toHaveLength(3);
+    expect(parsed.detectedLabelProperty).toBe('name');
+
+    // Projection sanity checks
+    const tokyoJapan = projectJapanPoint([139.7671, 35.6812]);
+    expect(tokyoJapan[0]).toBeGreaterThan(500);
+    expect(tokyoJapan[1]).toBeGreaterThan(400);
+
+    // Okinawa maps to top-left inset
+    const nahaJapan = projectJapanPoint([127.646, 26.1958]);
+    expect(nahaJapan[0]).toBeLessThan(350);
+    expect(nahaJapan[1]).toBeLessThan(350);
+
+    const tokyoWorld = projectWorldPoint([139.7671, 35.6812]);
+    expect(tokyoWorld[0]).toBeGreaterThan(600);
+    expect(tokyoWorld[1]).toBeLessThan(300);
+
+    const svgLine = projectFeatureToSvg(parsed.features[2], projectJapanPoint);
+    expect(svgLine.linePaths).toHaveLength(1);
+
+    // Invalid GeoJSON returns error
+    expect(parseGeoJsonToFeatures('not json').ok).toBe(false);
+    expect(
+      parseGeoJsonToFeatures(
+        JSON.stringify({ type: 'Point', coordinates: [999, 35] })
+      ).ok
+    ).toBe(false);
+
+    // Create project and test GIS layer CRUD
+    const createProjRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'GISテスト', mapType: 'japan' }),
+    });
+    expect(createProjRes.status).toBe(201);
+    const project = ((await createProjRes.json()) as { project: ProjectDetail }).project;
+    expect(project.gisLayers).toEqual([]);
+
+    const addLayerRes = await app.request(`/api/projects/${project.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '拠点・路線',
+        color: '#3b82f6',
+        opacity: 0.8,
+        showLabels: true,
+        labelProperty: 'name',
+        features: parsed.features,
+      }),
+    });
+    expect(addLayerRes.status).toBe(201);
+    const afterAdd = ((await addLayerRes.json()) as { project: ProjectDetail }).project;
+    expect(afterAdd.gisLayers).toHaveLength(1);
+    const layer = afterAdd.gisLayers[0];
+    expect(layer.name).toBe('拠点・路線');
+    expect(layer.color).toBe('#3b82f6');
+    expect(layer.opacity).toBe(0.8);
+    expect(layer.visible).toBe(true);
+    expect(layer.showLabels).toBe(true);
+    expect(layer.features).toHaveLength(3);
+
+    const patchLayerRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layer.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visible: false, opacity: 0.5, color: '#10b981' }),
+      }
+    );
+    expect(patchLayerRes.status).toBe(200);
+    const afterPatch = ((await patchLayerRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPatch.gisLayers[0].visible).toBe(false);
+    expect(afterPatch.gisLayers[0].opacity).toBe(0.5);
+    expect(afterPatch.gisLayers[0].color).toBe('#10b981');
+
+    const delLayerRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layer.id}`,
+      { method: 'DELETE' }
+    );
+    expect(delLayerRes.status).toBe(200);
+    const afterDel = ((await delLayerRes.json()) as { project: ProjectDetail }).project;
+    expect(afterDel.gisLayers).toEqual([]);
+  });
+
+  it('detects prefectures from GIS properties and coordinates and merges ToDos without duplicates', async () => {
+    const detected = await detectAreasForGisLayer(
+      {
+        id: 'layer-1',
+        name: '拠点',
+        color: '#ef4444',
+        opacity: 0.8,
+        visible: true,
+        showLabels: false,
+        labelProperty: 'name',
+        createdAt: '2026-12-08T00:00:00Z',
+        features: [
+          {
+            id: 'f1',
+            geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+            properties: { name: '東京駅' },
+          },
+          {
+            id: 'f2',
+            geometry: { type: 'Point', coordinates: [127.6792, 26.2123] },
+            properties: { name: '那覇市役所' },
+          },
+          {
+            id: 'f3',
+            geometry: { type: 'Point', coordinates: [0, 0] },
+            properties: { name: '大阪城', prefecture: '大阪府' },
+          },
+        ],
+      },
+      'japan'
+    );
+
+    expect(detected[0].areaCode).toBe('13');
+    expect(detected[0].detectedBy).toBe('coordinate');
+    expect(detected[1].areaCode).toBe('47');
+    expect(detected[1].detectedBy).toBe('coordinate');
+    expect(detected[2].areaCode).toBe('27');
+    expect(detected[2].detectedBy).toBe('property');
+
+    const existingRecords = {
+      '13': {
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
+        color: null,
+        updatedAt: '',
+        memo: '',
+        todos: [{ id: 'existing-1', title: '東京駅', completed: true, memo: '完了済み' }],
+      },
+    };
+
+    const merged = buildMergedAreaSettingsForGisTodos(
+      [
+        { areaCode: '13', title: '東京駅', memo: '' }, // duplicate -> skip
+        { areaCode: '13', title: '品川駅', memo: '新規' },
+        { areaCode: '47', title: '那覇市役所', memo: '' },
+      ],
+      existingRecords
+    );
+
+    expect(merged.addedCount).toBe(2);
+    expect(merged.skippedCount).toBe(1);
+    expect(merged.affectedAreaCount).toBe(2);
+    expect(merged.areaSettings['13'].todos?.map((t) => t.title)).toEqual([
+      '東京駅',
+      '品川駅',
+    ]);
+    expect(merged.areaSettings['47'].todos?.map((t) => t.title)).toEqual([
+      '那覇市役所',
+    ]);
   });
 });

@@ -259,6 +259,7 @@ async function processPrefecture(prefNum) {
     municipalities.sort((a, b) => a.code.localeCompare(b.code));
     return {
       viewBox: `0 0 ${VIEWBOX_WIDTH} ${VIEWBOX_HEIGHT}`,
+      projection: { minX, minY, scale, offsetX, offsetY },
       neutralPaths,
       municipalities,
     };
@@ -309,6 +310,7 @@ async function processPrefecture(prefNum) {
   const prefData = {
     prefCode: String(prefNum),
     viewBox: allView.viewBox,
+    projection: allView.projection,
     neutralPaths: allView.neutralPaths,
     municipalities: allView.municipalities,
     ...(views ? { views } : {}),

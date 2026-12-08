@@ -1,9 +1,11 @@
 import type {
+  CreateGisLayerInput,
   CreateProjectInput,
   CreateUserInput,
   MasterUser,
   ProjectDetail,
   ProjectSummary,
+  UpdateGisLayerInput,
   UpdateProjectInput,
   UpdateUserInput,
   UpsertAreaRecordInput,
@@ -130,4 +132,46 @@ export async function deleteUser(id: string): Promise<void> {
       method: 'DELETE',
     }
   );
+}
+
+export async function createGisLayer(
+  projectId: string,
+  input: CreateGisLayerInput
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
+export async function updateGisLayer(
+  projectId: string,
+  layerId: string,
+  input: UpdateGisLayerInput
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
+export async function deleteGisLayer(
+  projectId: string,
+  layerId: string
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+  return data.project;
 }
