@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  Calendar,
   CalendarClock,
   Check,
   CheckSquare,
@@ -10,6 +11,7 @@ import {
   Search,
   Settings,
   Square,
+  Target,
   X,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import type {
   UpsertAreaRecordInput,
   UserSnapshot,
 } from '../shared/types.ts';
+import { TargetDateBadge } from './TargetDateBadge.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
 interface AreaDialogProps {
@@ -62,6 +65,9 @@ export function AreaDialog({
 }: AreaDialogProps) {
   const [updatedAt, setUpdatedAt] = useState('');
   const [memo, setMemo] = useState('');
+  const [isTarget, setIsTarget] = useState(false);
+  const [targetDate, setTargetDate] = useState('');
+  const [manualCompleted, setManualCompleted] = useState(true);
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [editingMemoTodoIds, setEditingMemoTodoIds] = useState<Record<string, boolean>>({});
   const [todoSearch, setTodoSearch] = useState('');
@@ -77,6 +83,9 @@ export function AreaDialog({
         : getLocalDateTimeInputValue()
     );
     setMemo(record?.memo ?? '');
+    setIsTarget(record?.isTarget ?? false);
+    setTargetDate(record?.targetDate ?? '');
+    setManualCompleted(record ? record.manualCompleted : true);
     setTodos(record?.todos.map((t) => ({ ...t, memo: t.memo ?? '' })) ?? []);
     setEditingMemoTodoIds({});
     setTodoSearch('');
@@ -136,7 +145,7 @@ export function AreaDialog({
   const effectiveColor = record?.color ?? accentColor;
   const doneCount = todos.filter((t) => t.completed).length;
   const isCompletedPreview =
-    todos.length > 0 ? doneCount === todos.length : Boolean(record?.isCompleted);
+    todos.length > 0 ? doneCount === todos.length : manualCompleted;
   const isInProgress =
     !isCompletedPreview &&
     todos.length > 0 &&
@@ -191,7 +200,9 @@ export function AreaDialog({
     await onSave(area.code, {
       updatedAt,
       memo,
-      manualCompleted: todos.length === 0,
+      isTarget,
+      targetDate: targetDate ? targetDate : null,
+      manualCompleted: todos.length === 0 ? manualCompleted : false,
       updatedBy: activeUserSnapshot,
       todos: todos.map((t) => ({
         id: t.id,
@@ -235,6 +246,12 @@ export function AreaDialog({
               >
                 {area.name}
               </h2>
+              {isTarget && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-700">
+                  <Target className="h-3 w-3" />
+                  目標対象
+                </span>
+              )}
               {isCompletedPreview ? (
                 <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
                   完了済み
@@ -533,6 +550,74 @@ export function AreaDialog({
               )}
             </div>
 
+            {/* Goal & Target Date */}
+            <section className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <Target className="h-3.5 w-3.5 text-slate-600" />
+                  目標・達成目標日
+                </div>
+                {targetDate && (
+                  <TargetDateBadge
+                    targetDate={targetDate}
+                    isCompleted={isCompletedPreview}
+                  />
+                )}
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={isTarget}
+                    onChange={(e) => setIsTarget(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                  />
+                  目標対象に指定する
+                </label>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="area-target-date"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600"
+                  >
+                    <Calendar className="h-3.5 w-3.5" />
+                    目標日
+                  </label>
+                  <input
+                    id="area-target-date"
+                    type="date"
+                    value={targetDate}
+                    onChange={(e) => setTargetDate(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-slate-500 focus:outline-none"
+                  />
+                  {targetDate && (
+                    <button
+                      type="button"
+                      onClick={() => setTargetDate('')}
+                      className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      クリア
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {todos.length === 0 && (
+                <div className="mt-2.5 border-t border-slate-200/70 pt-2.5">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={manualCompleted}
+                      onChange={(e) => setManualCompleted(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                    />
+                    この{mapType === 'world' ? '国・地域' : '都道府県'}を完了済みにする
+                  </label>
+                </div>
+              )}
+            </section>
+
             {/* Updated at */}
             <div>
               <div className="mb-1.5 flex items-center justify-between">
@@ -614,7 +699,9 @@ export function AreaDialog({
                 {isSubmitting
                   ? '保存中...'
                   : todos.length === 0
-                  ? '完了として保存'
+                  ? manualCompleted
+                    ? '完了として保存'
+                    : '保存する'
                   : doneCount === todos.length
                   ? `保存（完了！ ${doneCount}/${todos.length}）`
                   : `保存（進捗 ${doneCount}/${todos.length}）`}

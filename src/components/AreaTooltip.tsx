@@ -1,6 +1,7 @@
 import { blendHexWithWhite, getAreaFillIntensity } from '../shared/colors.ts';
 import { formatDialogDateTime } from '../shared/datetime.ts';
 import type { AreaInfo, AreaRecord } from '../shared/types.ts';
+import { TargetDateBadge } from './TargetDateBadge.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
 interface AreaTooltipProps {
@@ -43,7 +44,11 @@ export function AreaTooltip({
   const isInProgress =
     !isCompleted && todos.length > 0 && (doneTodos > 0 || Boolean(record?.updatedAt));
   const hasDetailRecord = Boolean(
-    record && (record.updatedAt || record.memo.trim() || record.isCompleted)
+    record &&
+      (record.updatedAt ||
+        record.memo.trim() ||
+        record.isCompleted ||
+        record.targetDate)
   );
   const intensity = getAreaFillIntensity(record);
   const displayColor =
@@ -64,6 +69,11 @@ export function AreaTooltip({
           style={{ backgroundColor: displayColor }}
         />
         <span className="text-sm font-bold text-slate-900">{area.name}</span>
+        {record?.isTarget && (
+          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+            目標
+          </span>
+        )}
         {isCompleted ? (
           <span className="ml-auto rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
             完了
@@ -85,6 +95,14 @@ export function AreaTooltip({
 
       {hasDetailRecord && record ? (
         <div className="mt-2 space-y-1.5 border-t border-slate-100 pt-2 text-xs">
+          {record.targetDate && (
+            <div>
+              <TargetDateBadge
+                targetDate={record.targetDate}
+                isCompleted={isCompleted}
+              />
+            </div>
+          )}
           {todos.length > 0 && (
             <div className="text-slate-600">
               <span className="font-medium text-slate-700">ToDo進捗: </span>

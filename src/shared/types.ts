@@ -48,6 +48,8 @@ export interface AreaRecord {
   areaName: string;
   isCompleted: boolean;
   manualCompleted: boolean;
+  isTarget: boolean;
+  targetDate: string | null;
   color: string | null;
   updatedAt: string;
   memo: string;
@@ -63,6 +65,8 @@ export interface ProjectSummary {
   mapType: MapType;
   totalCount: number;
   targetCount: number;
+  targetAreaCodes: string[];
+  targetCompletedCount: number;
   completedCount: number;
   uncheckedCount: number;
   isTargetAchieved: boolean;
@@ -82,6 +86,8 @@ export interface AreaTodoSettingInput {
 
 export interface AreaSettingInput {
   color?: string | null;
+  isTarget?: boolean;
+  targetDate?: string | null;
   todos?: AreaTodoSettingInput[];
 }
 
@@ -91,6 +97,7 @@ export interface CreateProjectInput {
   color?: string;
   mapType?: MapType;
   targetCount?: number;
+  targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
 }
 
@@ -99,6 +106,7 @@ export interface UpdateProjectInput {
   description?: string;
   color?: string;
   targetCount?: number;
+  targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
 }
 
@@ -114,6 +122,8 @@ export interface UpsertAreaRecordInput {
   updatedAt: string;
   memo: string;
   color?: string | null;
+  isTarget?: boolean;
+  targetDate?: string | null;
   manualCompleted?: boolean;
   updatedBy?: UserSnapshot | null;
   todos?: UpsertAreaTodoInput[];

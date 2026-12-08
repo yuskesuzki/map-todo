@@ -7,8 +7,10 @@ import type { MapType, ProjectDetail } from '../shared/types.ts';
 import {
   AreaSettingsEditor,
   buildAreaSettingsPayload,
+  isAreaSettingConfigured,
   type AreaDraftSetting,
 } from './AreaSettingsEditor.tsx';
+import { TargetAreaPicker } from './TargetAreaPicker.tsx';
 
 const TARGET_PRESETS: Record<MapType, readonly number[]> = {
   japan: [10, 24, 47],
@@ -29,9 +31,16 @@ function extractInitialAreaSettings(
 ): Record<string, AreaDraftSetting> {
   const result: Record<string, AreaDraftSetting> = {};
   for (const [code, record] of Object.entries(project.records)) {
-    if (record.color !== null || record.todos.length > 0) {
+    if (
+      record.color !== null ||
+      record.isTarget ||
+      record.targetDate !== null ||
+      record.todos.length > 0
+    ) {
       result[code] = {
         color: record.color,
+        isTarget: record.isTarget,
+        targetDate: record.targetDate,
         todos: record.todos.map((todo) => ({
           id: todo.id,
           title: todo.title,
@@ -57,6 +66,9 @@ export function ProjectSettingsDialog({
   const [description, setDescription] = useState(project.description);
   const [color, setColor] = useState(project.color);
   const [targetCount, setTargetCount] = useState(project.targetCount);
+  const [targetMode, setTargetMode] = useState<'areas' | 'count'>(
+    project.targetAreaCodes.length > 0 ? 'areas' : 'count'
+  );
   const [areaSettings, setAreaSettings] = useState<Record<string, AreaDraftSetting>>({});
   const [initialConfiguredCodes, setInitialConfiguredCodes] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -72,6 +84,7 @@ export function ProjectSettingsDialog({
     setDescription(project.description);
     setColor(project.color);
     setTargetCount(project.targetCount);
+    setTargetMode(project.targetAreaCodes.length > 0 ? 'areas' : 'count');
     setAreaSettings(extracted);
     setInitialConfiguredCodes(Object.keys(extracted));
     setError(null);
@@ -92,11 +105,49 @@ export function ProjectSettingsDialog({
 
   const configuredAreaCount = useMemo(
     () =>
-      Object.values(areaSettings).filter(
-        (item) => item.color !== null || item.todos.length > 0
-      ).length,
+      Object.values(areaSettings).filter((item) => isAreaSettingConfigured(item)).length,
     [areaSettings]
   );
+
+  const targetAreaCodes = useMemo(
+    () =>
+      Object.entries(areaSettings)
+        .filter(([, setting]) => setting.isTarget)
+        .map(([code]) => code),
+    [areaSettings]
+  );
+
+  const handleAreaSettingsChange = (next: Record<string, AreaDraftSetting>) => {
+    setAreaSettings(next);
+    const hasTargets = Object.values(next).some((item) => item.isTarget);
+    if (hasTargets) {
+      setTargetMode('areas');
+    }
+  };
+
+  const handleTargetAreaCodesChange = (nextCodes: string[]) => {
+    const nextSet = new Set(nextCodes);
+    setAreaSettings((prev) => {
+      const next: Record<string, AreaDraftSetting> = {};
+      const allCodes = new Set([...Object.keys(prev), ...nextCodes]);
+      for (const code of allCodes) {
+        const existing = prev[code] ?? {
+          color: null,
+          isTarget: false,
+          targetDate: null,
+          todos: [],
+        };
+        const updated: AreaDraftSetting = {
+          ...existing,
+          isTarget: nextSet.has(code),
+        };
+        if (isAreaSettingConfigured(updated)) {
+          next[code] = updated;
+        }
+      }
+      return next;
+    });
+  };
 
   if (!isOpen) {
     return null;
@@ -119,7 +170,13 @@ export function ProjectSettingsDialog({
       setError('プロジェクト名を入力してください');
       return;
     }
-    if (
+    if (targetMode === 'areas') {
+      if (targetAreaCodes.length === 0) {
+        setActiveTab('general');
+        setError(`目標にする${unitLabel}を1つ以上選択してください`);
+        return;
+      }
+    } else if (
       !Number.isInteger(targetCount) ||
       targetCount < 1 ||
       targetCount > project.totalCount
@@ -140,7 +197,9 @@ export function ProjectSettingsDialog({
         name: trimmedName,
         description: description.trim(),
         color,
-        targetCount,
+        targetCount:
+          targetMode === 'areas' ? targetAreaCodes.length : targetCount,
+        targetAreaCodes: targetMode === 'areas' ? targetAreaCodes : [],
         areaSettings: areaSettingsPayload,
       });
       onUpdated(updated);
@@ -279,63 +338,100 @@ export function ProjectSettingsDialog({
 
                 <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      htmlFor="settings-target-count"
-                      className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-800"
-                    >
+                    <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-800">
                       <Target className="h-4 w-4 text-slate-600" />
-                      目標達成数（目標値）
-                    </label>
+                      目標設定
+                    </span>
                     <span className="text-xs font-medium text-slate-500">
                       全体: {project.totalCount} {unitLabel}
                     </span>
                   </div>
 
-                  <div className="mt-3 flex flex-wrap items-center gap-3">
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="settings-target-count"
-                        type="number"
-                        min={1}
-                        max={project.totalCount}
-                        value={targetCount}
-                        onChange={(e) => handleTargetChange(Number(e.target.value))}
-                        className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-slate-500 focus:ring-2 focus:ring-slate-200 focus:outline-none"
+                  <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setTargetMode('areas')}
+                      className={`rounded-md py-1.5 transition-colors ${
+                        targetMode === 'areas'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      特定の{unitLabel}を指定 ({targetAreaCodes.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTargetMode('count')}
+                      className={`rounded-md py-1.5 transition-colors ${
+                        targetMode === 'count'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      達成数のみを指定 ({targetCount})
+                    </button>
+                  </div>
+
+                  {targetMode === 'areas' ? (
+                    <div className="mt-3 space-y-2">
+                      <p className="text-xs text-slate-600">
+                        達成目標にする{unitLabel}を任意の個数選択してください。選択したすべてを完了すると目標達成になります。
+                      </p>
+                      <TargetAreaPicker
+                        mapType={project.mapType}
+                        selectedCodes={targetAreaCodes}
+                        onChange={handleTargetAreaCodesChange}
                       />
-                      <span className="text-sm text-slate-600">
-                        / {project.totalCount} 箇所
-                      </span>
                     </div>
+                  ) : (
+                    <>
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-2">
+                          <input
+                            id="settings-target-count"
+                            type="number"
+                            min={1}
+                            max={project.totalCount}
+                            value={targetCount}
+                            onChange={(e) => handleTargetChange(Number(e.target.value))}
+                            className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-slate-500 focus:ring-2 focus:ring-slate-200 focus:outline-none"
+                          />
+                          <span className="text-sm text-slate-600">
+                            / {project.totalCount} 箇所
+                          </span>
+                        </div>
 
-                    <input
-                      type="range"
-                      min={1}
-                      max={project.totalCount}
-                      value={targetCount}
-                      onChange={(e) => handleTargetChange(Number(e.target.value))}
-                      aria-label="目標達成数スライダー"
-                      className="min-w-[140px] flex-1 accent-slate-900"
-                    />
-                  </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={project.totalCount}
+                          value={targetCount}
+                          onChange={(e) => handleTargetChange(Number(e.target.value))}
+                          aria-label="目標達成数スライダー"
+                          className="min-w-[140px] flex-1 accent-slate-900"
+                        />
+                      </div>
 
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    {TARGET_PRESETS[project.mapType].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => handleTargetChange(preset)}
-                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                          targetCount === preset
-                            ? 'border-slate-900 bg-slate-900 text-white'
-                            : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                        }`}
-                      >
-                        {preset === project.totalCount
-                          ? `全制覇 (${preset})`
-                          : `${preset}箇所`}
-                      </button>
-                    ))}
-                  </div>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        {TARGET_PRESETS[project.mapType].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => handleTargetChange(preset)}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              targetCount === preset
+                                ? 'border-slate-900 bg-slate-900 text-white'
+                                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                            }`}
+                          >
+                            {preset === project.totalCount
+                              ? `全制覇 (${preset})`
+                              : `${preset}箇所`}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 <div>
@@ -385,7 +481,7 @@ export function ProjectSettingsDialog({
                 mapType={project.mapType}
                 baseColor={color}
                 value={areaSettings}
-                onChange={setAreaSettings}
+                onChange={handleAreaSettingsChange}
                 initialSelectedAreaCode={initialAreaCode}
               />
             )}

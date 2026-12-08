@@ -24,6 +24,7 @@ import { AreaTooltip } from '../components/AreaTooltip.tsx';
 import { JapanMap } from '../components/JapanMap.tsx';
 import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
+import { TargetDateBadge } from '../components/TargetDateBadge.tsx';
 import { UserBadge } from '../components/UserBadge.tsx';
 import {
   getAreaByCode,
@@ -60,6 +61,7 @@ export function ProjectMapPage() {
   const [hoveredAreaCode, setHoveredAreaCode] = useState<string | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [targetOnly, setTargetOnly] = useState(false);
   const [areaSearch, setAreaSearch] = useState('');
   const [userFilter, setUserFilter] = useState<string>('all');
 
@@ -233,13 +235,16 @@ export function ProjectMapPage() {
       return key === userFilter;
     };
 
-    return allAreas.filter((area) => {
+    const filtered = allAreas.filter((area) => {
       const record = project.records[area.code];
       const isCompleted = Boolean(record?.isCompleted);
       if (filterMode === 'unchecked' && isCompleted) {
         return false;
       }
       if (filterMode === 'completed' && !isCompleted) {
+        return false;
+      }
+      if (targetOnly && !record?.isTarget) {
         return false;
       }
       if (userFilter === 'unassigned') {
@@ -266,7 +271,26 @@ export function ProjectMapPage() {
       }
       return true;
     });
-  }, [project, allAreas, filterMode, areaSearch, userFilter]);
+
+    if (!targetOnly) {
+      return filtered;
+    }
+
+    return [...filtered].sort((a, b) => {
+      const dateA = project.records[a.code]?.targetDate ?? null;
+      const dateB = project.records[b.code]?.targetDate ?? null;
+      if (dateA && dateB) {
+        return dateA.localeCompare(dateB);
+      }
+      if (dateA) {
+        return -1;
+      }
+      if (dateB) {
+        return 1;
+      }
+      return 0;
+    });
+  }, [project, allAreas, filterMode, targetOnly, areaSearch, userFilter]);
 
   if (loading) {
     return (
@@ -296,9 +320,16 @@ export function ProjectMapPage() {
   }
 
   const unitLabel = getAreaUnitLabel(project.mapType);
+  const hasSpecificTargets = project.targetAreaCodes.length > 0;
+  const progressDone = hasSpecificTargets
+    ? project.targetCompletedCount
+    : project.completedCount;
+  const progressTotal = hasSpecificTargets
+    ? project.targetAreaCodes.length
+    : project.targetCount;
   const targetPct = Math.min(
     100,
-    Math.round((project.completedCount / project.targetCount) * 100)
+    Math.round((progressDone / Math.max(1, progressTotal)) * 100)
   );
   const hoveredArea = hoveredAreaCode
     ? getAreaByCode(project.mapType, hoveredAreaCode) ?? null
@@ -354,13 +385,13 @@ export function ProjectMapPage() {
             {project.isTargetAchieved ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700">
                 <Trophy className="h-3.5 w-3.5" />
-                目標達成！（{project.completedCount} / 目標 {project.targetCount}）
+                目標達成！（{progressDone} / 目標 {progressTotal}）
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
                 <Target className="h-3.5 w-3.5" />
-                目標 {project.completedCount} / {project.targetCount}
-                （あと {project.targetCount - project.completedCount}）
+                目標 {progressDone} / {progressTotal}
+                （あと {Math.max(0, progressTotal - progressDone)}）
               </span>
             )}
 
@@ -472,6 +503,23 @@ export function ProjectMapPage() {
               </button>
             </div>
 
+            {project.targetAreaCodes.length > 0 && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => setTargetOnly((prev) => !prev)}
+                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    targetOnly
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <Target className="h-3.5 w-3.5" />
+                  目標対象のみ・目標日順 ({project.targetAreaCodes.length})
+                </button>
+              </div>
+            )}
+
             <div className="mt-2 flex items-center gap-1.5">
               {selectedFilterOption ? (
                 <UserBadge
@@ -540,9 +588,16 @@ export function ProjectMapPage() {
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-medium text-slate-900">
-                          {area.name}
-                        </span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-sm font-medium text-slate-900">
+                            {area.name}
+                          </span>
+                          {record?.isTarget && (
+                            <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                              目標
+                            </span>
+                          )}
+                        </div>
                         <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-slate-400">
                           {record?.color && (
                             <span
@@ -554,6 +609,14 @@ export function ProjectMapPage() {
                           {area.region}
                         </span>
                       </div>
+                      {record?.targetDate && (
+                        <div className="mt-1">
+                          <TargetDateBadge
+                            targetDate={record.targetDate}
+                            isCompleted={isCompleted}
+                          />
+                        </div>
+                      )}
                       {todos.length > 0 && (
                         <div className="mt-0.5">
                           <span

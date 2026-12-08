@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getAreaByCode, getTotalCountForMapType } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
+import { isValidDateString } from '../src/shared/datetime.ts';
 import type {
   AreaRecord,
   AreaSettingInput,
@@ -35,6 +36,8 @@ interface AreaRecordRow {
   area_code: string;
   area_name: string;
   manual_completed: number;
+  is_target: number;
+  target_date: string | null;
   color: string | null;
   updated_at: string;
   memo: string;
@@ -108,6 +111,8 @@ function ensureSchema(db: DatabaseSync): void {
       area_code TEXT PRIMARY KEY,
       area_name TEXT NOT NULL,
       manual_completed INTEGER NOT NULL DEFAULT 1,
+      is_target INTEGER NOT NULL DEFAULT 0,
+      target_date TEXT DEFAULT NULL,
       color TEXT DEFAULT NULL,
       updated_at TEXT NOT NULL,
       memo TEXT NOT NULL DEFAULT ''
@@ -171,6 +176,12 @@ function ensureSchema(db: DatabaseSync): void {
   if (!recordColNames.has('updated_by_color')) {
     db.exec('ALTER TABLE area_records ADD COLUMN updated_by_color TEXT DEFAULT NULL;');
   }
+  if (!recordColNames.has('is_target')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN is_target INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!recordColNames.has('target_date')) {
+    db.exec('ALTER TABLE area_records ADD COLUMN target_date TEXT DEFAULT NULL;');
+  }
 
   if (tableExists(db, 'prefecture_records')) {
     db.exec('BEGIN IMMEDIATE');
@@ -226,23 +237,46 @@ function readProjectSummaryFromDb(db: DatabaseSync): ProjectSummary | null {
 
   const mapType = normalizeMapType(meta.map_type);
   const totalCount = getTotalCountForMapType(mapType);
-  const targetCount = Math.min(totalCount, Math.max(1, Number(meta.target_count || totalCount)));
+  const fallbackTargetCount = Math.min(
+    totalCount,
+    Math.max(1, Number(meta.target_count || totalCount))
+  );
+
+  const completedCondition = `(
+    (
+      EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code)
+      AND NOT EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code AND at.completed = 0)
+    ) OR (
+      NOT EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code)
+      AND ar.manual_completed = 1
+    )
+  )`;
 
   const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS count
-       FROM area_records ar
-       WHERE (
-         EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code)
-         AND NOT EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code AND at.completed = 0)
-       ) OR (
-         NOT EXISTS (SELECT 1 FROM area_todos at WHERE at.area_code = ar.area_code)
-         AND ar.manual_completed = 1
-       )`
-    )
+    .prepare(`SELECT COUNT(*) AS count FROM area_records ar WHERE ${completedCondition}`)
     .get() as { count: number };
 
   const completedCount = Number(countRow?.count ?? 0);
+
+  const targetRows = db
+    .prepare('SELECT area_code FROM area_records WHERE is_target = 1 ORDER BY area_code ASC')
+    .all() as Array<{ area_code: string }>;
+  const targetAreaCodes = targetRows.map((row) => row.area_code);
+
+  let targetCount = fallbackTargetCount;
+  let targetCompletedCount = completedCount;
+  let isTargetAchieved = completedCount >= fallbackTargetCount;
+
+  if (targetAreaCodes.length > 0) {
+    const targetCompletedRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM area_records ar WHERE ar.is_target = 1 AND ${completedCondition}`
+      )
+      .get() as { count: number };
+    targetCount = targetAreaCodes.length;
+    targetCompletedCount = Number(targetCompletedRow?.count ?? 0);
+    isTargetAchieved = targetCompletedCount >= targetAreaCodes.length;
+  }
 
   return {
     id: meta.id,
@@ -252,9 +286,11 @@ function readProjectSummaryFromDb(db: DatabaseSync): ProjectSummary | null {
     mapType,
     totalCount,
     targetCount,
+    targetAreaCodes,
+    targetCompletedCount,
     completedCount,
     uncheckedCount: Math.max(0, totalCount - completedCount),
-    isTargetAchieved: completedCount >= targetCount,
+    isTargetAchieved,
     createdAt: meta.created_at,
     updatedAt: meta.updated_at,
   };
@@ -286,7 +322,7 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
 
   const recordRows = db
     .prepare(
-      `SELECT area_code, area_name, manual_completed, color, updated_at, memo,
+      `SELECT area_code, area_name, manual_completed, is_target, target_date, color, updated_at, memo,
               updated_by_id, updated_by_name, updated_by_icon, updated_by_color
        FROM area_records ORDER BY area_code ASC`
     )
@@ -333,6 +369,8 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       areaName: row.area_name,
       isCompleted,
       manualCompleted,
+      isTarget: Boolean(row.is_target),
+      targetDate: row.target_date ?? null,
       color: row.color ?? null,
       updatedAt: row.updated_at,
       memo: row.memo,
@@ -358,7 +396,7 @@ function applyAreaSettings(
   areaSettings: Record<string, AreaSettingInput>
 ): void {
   const selectRecord = db.prepare(
-    `SELECT area_code, area_name, manual_completed, color, updated_at, memo,
+    `SELECT area_code, area_name, manual_completed, is_target, target_date, color, updated_at, memo,
             updated_by_id, updated_by_name, updated_by_icon, updated_by_color
      FROM area_records WHERE area_code = ?`
   );
@@ -371,11 +409,13 @@ function applyAreaSettings(
     'SELECT id FROM area_todos WHERE area_code != ?'
   );
   const upsertRecord = db.prepare(
-    `INSERT INTO area_records (area_code, area_name, manual_completed, color, updated_at, memo)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO area_records (area_code, area_name, manual_completed, is_target, target_date, color, updated_at, memo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(area_code) DO UPDATE SET
        area_name = excluded.area_name,
        manual_completed = excluded.manual_completed,
+       is_target = excluded.is_target,
+       target_date = excluded.target_date,
        color = excluded.color,
        updated_at = excluded.updated_at,
        memo = excluded.memo`
@@ -404,6 +444,20 @@ function applyAreaSettings(
           ? setting.color
           : null
         : existingRow?.color ?? null;
+
+    const nextIsTarget =
+      setting.isTarget !== undefined
+        ? setting.isTarget
+          ? 1
+          : 0
+        : existingRow?.is_target ?? 0;
+
+    const nextTargetDate =
+      setting.targetDate !== undefined
+        ? setting.targetDate && isValidDateString(setting.targetDate)
+          ? setting.targetDate
+          : null
+        : existingRow?.target_date ?? null;
 
     let nextTodos: Array<{
       id: string;
@@ -488,7 +542,9 @@ function applyAreaSettings(
       nextTodos.length === 0 &&
       nextManualCompleted === 0 &&
       nextUpdatedAt === '' &&
-      nextMemo.trim() === ''
+      nextMemo.trim() === '' &&
+      nextIsTarget === 0 &&
+      nextTargetDate === null
     ) {
       deleteAreaRecordStmt.run(area.code);
       continue;
@@ -498,6 +554,8 @@ function applyAreaSettings(
       area.code,
       area.name,
       nextManualCompleted,
+      nextIsTarget,
+      nextTargetDate,
       nextColor,
       nextUpdatedAt,
       nextMemo
@@ -523,6 +581,70 @@ function applyAreaSettings(
   }
 }
 
+function applyTargetAreaCodes(
+  db: DatabaseSync,
+  mapType: MapType,
+  targetAreaCodes: string[]
+): void {
+  const validCodes = new Set<string>();
+  for (const code of targetAreaCodes) {
+    const area = getAreaByCode(mapType, code);
+    if (area) {
+      validCodes.add(area.code);
+    }
+  }
+
+  const existingTargets = db
+    .prepare('SELECT area_code FROM area_records WHERE is_target = 1')
+    .all() as Array<{ area_code: string }>;
+
+  for (const row of existingTargets) {
+    if (!validCodes.has(row.area_code)) {
+      db.prepare('UPDATE area_records SET is_target = 0 WHERE area_code = ?').run(
+        row.area_code
+      );
+      const todoCount = (
+        db
+          .prepare('SELECT COUNT(*) AS count FROM area_todos WHERE area_code = ?')
+          .get(row.area_code) as { count: number }
+      ).count;
+      const rec = db
+        .prepare(
+          'SELECT color, target_date, manual_completed, updated_at, memo FROM area_records WHERE area_code = ?'
+        )
+        .get(row.area_code) as
+        | {
+            color: string | null;
+            target_date: string | null;
+            manual_completed: number;
+            updated_at: string;
+            memo: string;
+          }
+        | undefined;
+      if (
+        rec &&
+        rec.color === null &&
+        rec.target_date === null &&
+        rec.manual_completed === 0 &&
+        rec.updated_at === '' &&
+        rec.memo.trim() === '' &&
+        Number(todoCount) === 0
+      ) {
+        db.prepare('DELETE FROM area_records WHERE area_code = ?').run(row.area_code);
+      }
+    }
+  }
+
+  for (const code of validCodes) {
+    const area = getAreaByCode(mapType, code)!;
+    db.prepare(
+      `INSERT INTO area_records (area_code, area_name, manual_completed, is_target, updated_at, memo)
+       VALUES (?, ?, 0, 1, '', '')
+       ON CONFLICT(area_code) DO UPDATE SET is_target = 1`
+    ).run(area.code, area.name);
+  }
+}
+
 export function createProject(dataDir: string, input: CreateProjectInput): ProjectDetail {
   ensureDataDir(dataDir);
   const id = crypto.randomUUID();
@@ -533,7 +655,9 @@ export function createProject(dataDir: string, input: CreateProjectInput): Proje
   const mapType: MapType = input.mapType === 'world' ? 'world' : 'japan';
   const totalCount = getTotalCountForMapType(mapType);
   const targetCount =
-    typeof input.targetCount === 'number' && Number.isInteger(input.targetCount)
+    input.targetAreaCodes && input.targetAreaCodes.length > 0
+      ? Math.min(totalCount, input.targetAreaCodes.length)
+      : typeof input.targetCount === 'number' && Number.isInteger(input.targetCount)
       ? Math.min(totalCount, Math.max(1, input.targetCount))
       : totalCount;
 
@@ -547,6 +671,9 @@ export function createProject(dataDir: string, input: CreateProjectInput): Proje
 
       if (input.areaSettings) {
         applyAreaSettings(db, mapType, input.areaSettings);
+      }
+      if (input.targetAreaCodes !== undefined) {
+        applyTargetAreaCodes(db, mapType, input.targetAreaCodes);
       }
 
       db.exec('COMMIT');
@@ -604,6 +731,9 @@ export function updateProject(
 
         if (input.areaSettings !== undefined) {
           applyAreaSettings(db, current.mapType, input.areaSettings);
+        }
+        if (input.targetAreaCodes !== undefined) {
+          applyTargetAreaCodes(db, current.mapType, input.targetAreaCodes);
         }
 
         db.exec('COMMIT');
@@ -705,11 +835,13 @@ export function upsertAreaRecord(
       const memo = input.memo ?? '';
       const existingRow = db
         .prepare(
-          'SELECT color, updated_by_id, updated_by_name, updated_by_icon, updated_by_color FROM area_records WHERE area_code = ?'
+          'SELECT color, is_target, target_date, updated_by_id, updated_by_name, updated_by_icon, updated_by_color FROM area_records WHERE area_code = ?'
         )
         .get(area.code) as
         | {
             color: string | null;
+            is_target: number;
+            target_date: string | null;
             updated_by_id: string | null;
             updated_by_name: string | null;
             updated_by_icon: string | null;
@@ -722,6 +854,18 @@ export function upsertAreaRecord(
           : isValidHexColor(input.color)
           ? input.color
           : null;
+      const isTarget =
+        input.isTarget !== undefined
+          ? input.isTarget
+            ? 1
+            : 0
+          : existingRow?.is_target ?? 0;
+      const targetDate =
+        input.targetDate !== undefined
+          ? input.targetDate && isValidDateString(input.targetDate)
+            ? input.targetDate
+            : null
+          : existingRow?.target_date ?? null;
 
       let updatedBy: UserSnapshot | null;
       if (input.updatedBy === undefined) {
@@ -756,13 +900,15 @@ export function upsertAreaRecord(
       try {
         db.prepare(
           `INSERT INTO area_records (
-             area_code, area_name, manual_completed, color, updated_at, memo,
+             area_code, area_name, manual_completed, is_target, target_date, color, updated_at, memo,
              updated_by_id, updated_by_name, updated_by_icon, updated_by_color
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(area_code) DO UPDATE SET
              area_name = excluded.area_name,
              manual_completed = excluded.manual_completed,
+             is_target = excluded.is_target,
+             target_date = excluded.target_date,
              color = excluded.color,
              updated_at = excluded.updated_at,
              memo = excluded.memo,
@@ -774,6 +920,8 @@ export function upsertAreaRecord(
           area.code,
           area.name,
           manualCompleted,
+          isTarget,
+          targetDate,
           color,
           updatedAt,
           memo,
@@ -867,13 +1015,18 @@ export function deleteAreaRecord(
 
       const now = new Date().toISOString();
       const existingRecord = db
-        .prepare('SELECT color FROM area_records WHERE area_code = ?')
-        .get(area.code) as { color: string | null } | undefined;
+        .prepare('SELECT color, is_target, target_date FROM area_records WHERE area_code = ?')
+        .get(area.code) as
+        | { color: string | null; is_target: number; target_date: string | null }
+        | undefined;
       const todoCountRow = db
         .prepare('SELECT COUNT(*) AS count FROM area_todos WHERE area_code = ?')
         .get(area.code) as { count: number };
       const hasAreaSettings =
-        Boolean(existingRecord?.color) || Number(todoCountRow?.count ?? 0) > 0;
+        Boolean(existingRecord?.color) ||
+        Boolean(existingRecord?.is_target) ||
+        Boolean(existingRecord?.target_date) ||
+        Number(todoCountRow?.count ?? 0) > 0;
 
       db.exec('BEGIN IMMEDIATE');
       try {

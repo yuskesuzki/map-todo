@@ -8,6 +8,7 @@ import {
   JAPAN_AREA_BY_CODE,
 } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
+import { isValidDateString } from '../src/shared/datetime.ts';
 import type {
   AreaSettingInput,
   AreaTodoSettingInput,
@@ -169,7 +170,12 @@ function parseAreaSettingsBody(
       return { ok: false, error: 'エリア設定の形式が不正です' };
     }
 
-    const obj = value as { color?: unknown; todos?: unknown };
+    const obj = value as {
+      color?: unknown;
+      isTarget?: unknown;
+      targetDate?: unknown;
+      todos?: unknown;
+    };
     let color: string | null | undefined;
     if (obj.color !== undefined) {
       if (obj.color === null || obj.color === '') {
@@ -178,6 +184,25 @@ function parseAreaSettingsBody(
         color = obj.color;
       } else {
         return { ok: false, error: '配色の形式が不正です' };
+      }
+    }
+
+    let isTarget: boolean | undefined;
+    if (obj.isTarget !== undefined) {
+      if (typeof obj.isTarget !== 'boolean') {
+        return { ok: false, error: '目標フラグの形式が不正です' };
+      }
+      isTarget = obj.isTarget;
+    }
+
+    let targetDate: string | null | undefined;
+    if (obj.targetDate !== undefined) {
+      if (obj.targetDate === null || obj.targetDate === '') {
+        targetDate = null;
+      } else if (typeof obj.targetDate === 'string' && isValidDateString(obj.targetDate)) {
+        targetDate = obj.targetDate;
+      } else {
+        return { ok: false, error: '達成目標日の形式が不正です（YYYY-MM-DD形式で指定してください）' };
       }
     }
 
@@ -222,10 +247,34 @@ function parseAreaSettingsBody(
       }
     }
 
-    areaSettings[areaCode] = { color, todos };
+    areaSettings[areaCode] = { color, isTarget, targetDate, todos };
   }
 
   return { ok: true, areaSettings };
+}
+
+function parseTargetAreaCodesBody(
+  raw: unknown,
+  mapType: MapType
+): { ok: true; targetAreaCodes?: string[] } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: '目標エリアの形式が不正です' };
+  }
+  const seen = new Set<string>();
+  const targetAreaCodes: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !getAreaByCode(mapType, item)) {
+      return { ok: false, error: '指定された目標エリアコードは対象地図に存在しません' };
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      targetAreaCodes.push(item);
+    }
+  }
+  return { ok: true, targetAreaCodes };
 }
 
 async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCode: string) {
@@ -237,6 +286,8 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     updatedAt?: unknown;
     memo?: unknown;
     color?: unknown;
+    isTarget?: unknown;
+    targetDate?: unknown;
     manualCompleted?: unknown;
     updatedBy?: unknown;
     todos?: unknown;
@@ -264,6 +315,24 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     }
   }
 
+  if (body.isTarget !== undefined && typeof body.isTarget !== 'boolean') {
+    return c.json({ error: '目標フラグの形式が不正です' }, 400);
+  }
+
+  let targetDate: string | null | undefined;
+  if (body.targetDate !== undefined) {
+    if (body.targetDate === null || body.targetDate === '') {
+      targetDate = null;
+    } else if (typeof body.targetDate === 'string' && isValidDateString(body.targetDate)) {
+      targetDate = body.targetDate;
+    } else {
+      return c.json(
+        { error: '達成目標日の形式が不正です（YYYY-MM-DD形式で指定してください）' },
+        400
+      );
+    }
+  }
+
   if (body.manualCompleted !== undefined && typeof body.manualCompleted !== 'boolean') {
     return c.json({ error: '完了フラグの形式が不正です' }, 400);
   }
@@ -282,6 +351,8 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
     updatedAt,
     memo,
     color,
+    isTarget: typeof body.isTarget === 'boolean' ? body.isTarget : undefined,
+    targetDate,
     manualCompleted:
       typeof body.manualCompleted === 'boolean' ? body.manualCompleted : undefined,
     updatedBy: parsedUpdatedBy.value,
@@ -424,6 +495,7 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       color?: unknown;
       mapType?: unknown;
       targetCount?: unknown;
+      targetAreaCodes?: unknown;
       areaSettings?: unknown;
     };
     try {
@@ -480,12 +552,18 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       return c.json({ error: parsedAreaSettings.error }, 400);
     }
 
+    const parsedTargetAreaCodes = parseTargetAreaCodesBody(body.targetAreaCodes, mapType);
+    if (!parsedTargetAreaCodes.ok) {
+      return c.json({ error: parsedTargetAreaCodes.error }, 400);
+    }
+
     const project = createProject(dataDir, {
       name,
       description,
       color,
       mapType,
       targetCount,
+      targetAreaCodes: parsedTargetAreaCodes.targetAreaCodes,
       areaSettings: parsedAreaSettings.areaSettings,
     });
     return c.json({ project }, 201);
@@ -520,6 +598,7 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       description?: unknown;
       color?: unknown;
       targetCount?: unknown;
+      targetAreaCodes?: unknown;
       areaSettings?: unknown;
     };
     try {
@@ -576,11 +655,20 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       return c.json({ error: parsedAreaSettings.error }, 400);
     }
 
+    const parsedTargetAreaCodes = parseTargetAreaCodesBody(
+      body.targetAreaCodes,
+      existing.mapType
+    );
+    if (!parsedTargetAreaCodes.ok) {
+      return c.json({ error: parsedTargetAreaCodes.error }, 400);
+    }
+
     const updated = updateProject(dataDir, id, {
       name,
       description,
       color,
       targetCount,
+      targetAreaCodes: parsedTargetAreaCodes.targetAreaCodes,
       areaSettings: parsedAreaSettings.areaSettings,
     });
     if (!updated) {

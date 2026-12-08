@@ -156,9 +156,16 @@ export function ProjectListPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {projects.map((project) => {
+                    const hasSpecificTargets = project.targetAreaCodes.length > 0;
+                    const progressDone = hasSpecificTargets
+                      ? project.targetCompletedCount
+                      : project.completedCount;
+                    const progressTotal = hasSpecificTargets
+                      ? project.targetAreaCodes.length
+                      : project.targetCount;
                     const targetPct = Math.min(
                       100,
-                      Math.round((project.completedCount / project.targetCount) * 100)
+                      Math.round((progressDone / Math.max(1, progressTotal)) * 100)
                     );
                     const allDone = project.completedCount === project.totalCount;
                     const unitLabel = getAreaUnitLabel(project.mapType);
@@ -211,13 +218,13 @@ export function ProjectListPage() {
                               ) : project.isTargetAchieved ? (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
                                   <CheckCircle2 className="h-3.5 w-3.5" />
-                                  目標達成！（{project.completedCount}/目標{project.targetCount}）
+                                  目標達成！（{progressDone}/目標{progressTotal}）
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
                                   <Target className="h-3.5 w-3.5" />
-                                  目標まであと {project.targetCount - project.completedCount} 箇所
-                                  （{project.completedCount}/目標{project.targetCount}）
+                                  目標まであと {Math.max(0, progressTotal - progressDone)} 箇所
+                                  （{progressDone}/目標{progressTotal}）
                                 </span>
                               )}
                               <span className="text-xs text-slate-500">

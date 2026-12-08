@@ -11,6 +11,11 @@ import {
   getContrastingTextColor,
   PRESET_COLORS,
 } from '../src/shared/colors.ts';
+import {
+  formatCountdownLabel,
+  getDaysUntilTargetDate,
+  isValidDateString,
+} from '../src/shared/datetime.ts';
 import type { MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
 import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
 
@@ -78,6 +83,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       areaName: '東京都',
       isCompleted: true,
       manualCompleted: true,
+      isTarget: false,
+      targetDate: null,
       color: '#f59e0b',
       updatedAt: '2026-12-06T16:40',
       memo: '東京本社の確認完了',
@@ -191,6 +198,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       areaName: '東京都',
       isCompleted: false,
       manualCompleted: false,
+      isTarget: false,
+      targetDate: null,
       color: '#f59e0b',
       updatedAt: '',
       memo: '',
@@ -511,6 +520,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       areaName: '東京都',
       isCompleted: false,
       manualCompleted: false,
+      isTarget: false,
+      targetDate: null,
       color: '#ef4444',
       updatedAt: '',
       memo: '',
@@ -522,6 +533,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       areaName: '神奈川県',
       isCompleted: false,
       manualCompleted: false,
+      isTarget: false,
+      targetDate: null,
       color: '#3b82f6',
       updatedAt: '',
       memo: '',
@@ -691,6 +704,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '東京都',
         isCompleted: false,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '',
         memo: '',
@@ -703,6 +718,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '東京都',
         isCompleted: true,
         manualCompleted: true,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '2026-12-07T08:00',
         memo: '',
@@ -725,6 +742,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '神奈川県',
         isCompleted: false,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '',
         memo: '',
@@ -739,6 +758,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '神奈川県',
         isCompleted: false,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '',
         memo: '',
@@ -753,6 +774,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '神奈川県',
         isCompleted: false,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '',
         memo: '',
@@ -767,6 +790,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '神奈川県',
         isCompleted: false,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '',
         memo: '',
@@ -781,6 +806,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         areaName: '神奈川県',
         isCompleted: true,
         manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
         color: null,
         updatedAt: '2026-12-07T08:00',
         memo: '',
@@ -933,5 +960,107 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     const afterDeleteUsers = ((await getProjRes.json()) as { project: ProjectDetail }).project;
     expect(afterDeleteUsers.records['13'].updatedBy?.name).toBe('田中 次郎');
     expect(afterDeleteUsers.records['13'].todos[0].completedBy?.name).toBe('佐藤 花子');
+  });
+
+  it('supports specific targetAreaCodes, per-area targetDate, preserves settings on reset, and validates targetDate', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '東名阪目標プロジェクト',
+        mapType: 'japan',
+        targetAreaCodes: ['13', '23', '27'],
+        areaSettings: {
+          '13': { isTarget: true, targetDate: '2026-12-20' },
+          '23': { isTarget: true, targetDate: '2026-12-05' },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectDetail }).project;
+    expect(created.targetAreaCodes).toEqual(['13', '23', '27']);
+    expect(created.targetCount).toBe(3);
+    expect(created.targetCompletedCount).toBe(0);
+    expect(created.isTargetAchieved).toBe(false);
+    expect(created.records['13'].isTarget).toBe(true);
+    expect(created.records['13'].targetDate).toBe('2026-12-20');
+    expect(created.records['27'].isTarget).toBe(true);
+    expect(created.records['27'].targetDate).toBeNull();
+
+    // Completing a non-target area (Osaka/27 is target, Hokkaido/1 is not)
+    const hokkaidoRes = await app.request(`/api/projects/${created.id}/areas/1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-08T10:00',
+        memo: '対象外だが記録',
+        manualCompleted: true,
+        todos: [],
+      }),
+    });
+    expect(hokkaidoRes.status).toBe(200);
+    const afterHokkaido = ((await hokkaidoRes.json()) as { project: ProjectDetail }).project;
+    expect(afterHokkaido.completedCount).toBe(1);
+    expect(afterHokkaido.targetCompletedCount).toBe(0);
+    expect(afterHokkaido.isTargetAchieved).toBe(false);
+
+    // Complete all 3 targeted areas
+    for (const code of ['13', '23', '27']) {
+      const res = await app.request(`/api/projects/${created.id}/areas/${code}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          updatedAt: '2026-12-08T11:00',
+          memo: '',
+          manualCompleted: true,
+          todos: [],
+        }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    const afterTargets = ((await (await app.request(`/api/projects/${created.id}`)).json()) as {
+      project: ProjectDetail;
+    }).project;
+    expect(afterTargets.targetCompletedCount).toBe(3);
+    expect(afterTargets.isTargetAchieved).toBe(true);
+    expect(afterTargets.records['13'].targetDate).toBe('2026-12-20');
+
+    // Resetting area 13 clears completion but preserves isTarget and targetDate
+    const resetRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'DELETE',
+    });
+    expect(resetRes.status).toBe(200);
+    const afterReset = ((await resetRes.json()) as { project: ProjectDetail }).project;
+    expect(afterReset.records['13'].isCompleted).toBe(false);
+    expect(afterReset.records['13'].isTarget).toBe(true);
+    expect(afterReset.records['13'].targetDate).toBe('2026-12-20');
+    expect(afterReset.targetCompletedCount).toBe(2);
+    expect(afterReset.isTargetAchieved).toBe(false);
+
+    // Invalid targetDate returns 400
+    const invalidDateRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-08T12:00',
+        memo: '',
+        targetDate: '2026-02-30',
+        manualCompleted: false,
+      }),
+    });
+    expect(invalidDateRes.status).toBe(400);
+  });
+
+  it('computes countdown day differences accurately including overdue negative days', () => {
+    const now = new Date(2026, 11, 8, 15, 30, 0); // 2026-12-08 local
+    expect(isValidDateString('2026-12-08')).toBe(true);
+    expect(isValidDateString('2026-02-30')).toBe(false);
+    expect(getDaysUntilTargetDate('2026-12-13', now)).toBe(5);
+    expect(getDaysUntilTargetDate('2026-12-08', now)).toBe(0);
+    expect(getDaysUntilTargetDate('2026-12-05', now)).toBe(-3);
+    expect(formatCountdownLabel(5)).toBe('あと5日');
+    expect(formatCountdownLabel(0)).toBe('あと0日（今日）');
+    expect(formatCountdownLabel(-3)).toBe('-3日');
   });
 });
