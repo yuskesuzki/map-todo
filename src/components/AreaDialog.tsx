@@ -67,7 +67,6 @@ export function AreaDialog({
   const [memo, setMemo] = useState('');
   const [isTarget, setIsTarget] = useState(false);
   const [targetDate, setTargetDate] = useState('');
-  const [manualCompleted, setManualCompleted] = useState(true);
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [editingMemoTodoIds, setEditingMemoTodoIds] = useState<Record<string, boolean>>({});
   const [todoSearch, setTodoSearch] = useState('');
@@ -85,7 +84,6 @@ export function AreaDialog({
     setMemo(record?.memo ?? '');
     setIsTarget(record?.isTarget ?? false);
     setTargetDate(record?.targetDate ?? '');
-    setManualCompleted(record ? record.manualCompleted : true);
     setTodos(record?.todos.map((t) => ({ ...t, memo: t.memo ?? '' })) ?? []);
     setEditingMemoTodoIds({});
     setTodoSearch('');
@@ -145,7 +143,7 @@ export function AreaDialog({
   const effectiveColor = record?.color ?? accentColor;
   const doneCount = todos.filter((t) => t.completed).length;
   const isCompletedPreview =
-    todos.length > 0 ? doneCount === todos.length : manualCompleted;
+    todos.length > 0 ? doneCount === todos.length : Boolean(record?.isCompleted);
   const isInProgress =
     !isCompletedPreview &&
     todos.length > 0 &&
@@ -192,8 +190,7 @@ export function AreaDialog({
     }));
   };
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
+  const saveWithCompletion = async (nextManualCompleted: boolean) => {
     if (!updatedAt) {
       return;
     }
@@ -202,7 +199,7 @@ export function AreaDialog({
       memo,
       isTarget,
       targetDate: targetDate ? targetDate : null,
-      manualCompleted: todos.length === 0 ? manualCompleted : false,
+      manualCompleted: todos.length === 0 ? nextManualCompleted : false,
       updatedBy: activeUserSnapshot,
       todos: todos.map((t) => ({
         id: t.id,
@@ -212,6 +209,11 @@ export function AreaDialog({
         completedBy: t.completed ? t.completedBy ?? null : null,
       })),
     });
+  };
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    await saveWithCompletion(true);
   };
 
   return (
@@ -602,20 +604,6 @@ export function AreaDialog({
                   )}
                 </div>
               </div>
-
-              {todos.length === 0 && (
-                <div className="mt-2.5 border-t border-slate-200/70 pt-2.5">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800">
-                    <input
-                      type="checkbox"
-                      checked={manualCompleted}
-                      onChange={(e) => setManualCompleted(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 accent-slate-900"
-                    />
-                    この{mapType === 'world' ? '国・地域' : '都道府県'}を完了済みにする
-                  </label>
-                </div>
-              )}
             </section>
 
             {/* Updated at */}
@@ -690,6 +678,16 @@ export function AreaDialog({
               >
                 キャンセル
               </button>
+              {todos.length === 0 && (
+                <button
+                  type="button"
+                  disabled={isSubmitting || !updatedAt}
+                  onClick={() => void saveWithCompletion(Boolean(record?.manualCompleted))}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {isSubmitting ? '保存中...' : 'メモを保存'}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={isSubmitting || !updatedAt}
@@ -699,9 +697,7 @@ export function AreaDialog({
                 {isSubmitting
                   ? '保存中...'
                   : todos.length === 0
-                  ? manualCompleted
-                    ? '完了として保存'
-                    : '保存する'
+                  ? '完了として保存'
                   : doneCount === todos.length
                   ? `保存（完了！ ${doneCount}/${todos.length}）`
                   : `保存（進捗 ${doneCount}/${todos.length}）`}
