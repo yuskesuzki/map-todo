@@ -772,6 +772,7 @@ export function ProjectMapPage() {
       <MunicipalityMapDialog
         area={muniMapArea}
         record={muniMapAreaCode ? project.records[muniMapAreaCode] : undefined}
+        allRecords={project.records}
         accentColor={project.color}
         gisLayers={project.gisLayers}
         selectedGisFeatureKey={
@@ -818,6 +819,8 @@ export function ProjectMapPage() {
 
       <GisFeaturePopup
         selection={selectedGisFeature}
+        records={project.records}
+        allLayers={project.gisLayers}
         onClose={() => setSelectedGisFeature(null)}
       />
     </div>

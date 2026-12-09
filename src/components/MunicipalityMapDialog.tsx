@@ -40,6 +40,7 @@ import { useMapViewport } from './useMapViewport.ts';
 interface MunicipalityMapDialogProps {
   area: AreaInfo | null;
   record?: AreaRecord;
+  allRecords?: Record<string, AreaRecord>;
   accentColor: string;
   gisLayers?: GisLayer[];
   selectedGisFeatureKey?: string | null;
@@ -59,6 +60,7 @@ interface MunicipalityMapDialogProps {
 export function MunicipalityMapDialog({
   area,
   record,
+  allRecords,
   accentColor,
   gisLayers = [],
   selectedGisFeatureKey,
@@ -597,6 +599,8 @@ export function MunicipalityMapDialog({
                     <GisOverlayLayer
                       layers={gisLayers}
                       projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
+                      records={allRecords ?? (record ? { [record.areaCode]: record } : {})}
+                      restrictAreaCode={area.code}
                       zoom={zoom}
                       baseStrokeWidth={1.3}
                       basePointRadius={4.5}

@@ -19,10 +19,15 @@ import {
   isValidDateString,
 } from '../src/shared/datetime.ts';
 import {
+  buildTodoIndexByTitle,
+  DEFAULT_GIS_COMPLETED_COLOR,
+  GIS_UNREGISTERED_COLOR,
   parseGeoJsonToFeatures,
   projectFeatureToSvg,
   projectJapanPoint,
   projectWorldPoint,
+  resolveGisFeatureTodoMatch,
+  resolveGisFeatureVisualStyle,
 } from '../src/shared/gis.ts';
 import {
   buildMergedAreaSettingsForGisTodos,
@@ -1202,6 +1207,9 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         visible: true,
         showLabels: false,
         labelProperty: 'name',
+        todoSyncEnabled: false,
+        completedColor: DEFAULT_GIS_COMPLETED_COLOR,
+        todoMatchProperty: '',
         createdAt: '2026-12-08T00:00:00Z',
         features: [
           {
@@ -1424,5 +1432,277 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     // 7. MCP Server instantiation check
     const mcp = createMcpServer(tempDir);
     expect(mcp).toBeDefined();
+  });
+
+  it('persists GIS ToDo sync settings, migrates legacy gis_layers, and resolves feature status colors', async () => {
+    // 1. Unit checks for matching and style resolution
+    const todoIndex = buildTodoIndexByTitle({
+      '13': {
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
+        color: null,
+        updatedAt: '2026-12-09T00:00:00Z',
+        memo: '',
+        todos: [
+          { id: 't1', title: ' 高尾山 ', completed: true, memo: '' },
+          { id: 't2', title: '東京駅', completed: false, memo: '' },
+        ],
+      },
+      '19': {
+        areaCode: '19',
+        areaName: '山梨県',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
+        color: null,
+        updatedAt: '2026-12-09T00:00:00Z',
+        memo: '',
+        todos: [
+          { id: 't3', title: '雲取山', completed: true, memo: '' },
+        ],
+      },
+      '11': {
+        areaCode: '11',
+        areaName: '埼玉県',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: false,
+        targetDate: null,
+        color: null,
+        updatedAt: '2026-12-09T00:00:00Z',
+        memo: '',
+        todos: [
+          { id: 't4', title: '雲取山', completed: false, memo: '' },
+        ],
+      },
+    });
+
+    const baseLayer = {
+      color: '#ef4444',
+      completedColor: '#16a34a',
+      opacity: 0.8,
+      labelProperty: 'name',
+      todoMatchProperty: '',
+      todoSyncEnabled: true,
+    };
+
+    // Whitespace trimmed match -> completed
+    const takaoMatch = resolveGisFeatureTodoMatch(
+      {
+        id: 'f-takao',
+        geometry: { type: 'Point', coordinates: [139.2436, 35.6253] },
+        properties: { name: '高尾山', code: 'TK-01' },
+      },
+      baseLayer,
+      todoIndex
+    );
+    expect(takaoMatch.status).toBe('completed');
+    expect(takaoMatch.matchedTodos).toHaveLength(1);
+    expect(resolveGisFeatureVisualStyle(baseLayer, takaoMatch.status)).toEqual({
+      color: '#16a34a',
+      opacity: 0.8,
+      fillOpacity: 0.8 * 0.45,
+    });
+
+    // Incomplete ToDo -> keeps layer base color
+    const tokyoMatch = resolveGisFeatureTodoMatch(
+      {
+        id: 'f-tokyo',
+        geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+        properties: { name: '東京駅' },
+      },
+      baseLayer,
+      todoIndex
+    );
+    expect(tokyoMatch.status).toBe('incomplete');
+    expect(resolveGisFeatureVisualStyle(baseLayer, tokyoMatch.status)).toEqual({
+      color: '#ef4444',
+      opacity: 0.8,
+      fillOpacity: 0.8 * 0.4,
+    });
+
+    // Duplicate title across areas: global incomplete, but completed when restricted to 19
+    const kumotoriFeat = {
+      id: 'f-kumo',
+      geometry: { type: 'Point' as const, coordinates: [138.943, 35.855] as [number, number] },
+      properties: { name: '雲取山' },
+    };
+    expect(resolveGisFeatureTodoMatch(kumotoriFeat, baseLayer, todoIndex).status).toBe(
+      'incomplete'
+    );
+    expect(
+      resolveGisFeatureTodoMatch(kumotoriFeat, baseLayer, todoIndex, '19').status
+    ).toBe('completed');
+
+    // Unregistered feature -> muted gray & reduced opacity
+    const unregMatch = resolveGisFeatureTodoMatch(
+      {
+        id: 'f-fuji',
+        geometry: { type: 'Point', coordinates: [138.7274, 35.3606] },
+        properties: { name: '富士山' },
+      },
+      baseLayer,
+      todoIndex
+    );
+    expect(unregMatch.status).toBe('unregistered');
+    const unregStyle = resolveGisFeatureVisualStyle(baseLayer, unregMatch.status);
+    expect(unregStyle.color).toBe(GIS_UNREGISTERED_COLOR);
+    expect(unregStyle.opacity).toBeLessThan(baseLayer.opacity);
+
+    // Custom todoMatchProperty overrides labelProperty
+    const customMatch = resolveGisFeatureTodoMatch(
+      {
+        id: 'f-custom',
+        geometry: { type: 'Point', coordinates: [139.2436, 35.6253] },
+        properties: { name: '別名表示', altName: '高尾山' },
+      },
+      { ...baseLayer, todoMatchProperty: 'altName' },
+      todoIndex
+    );
+    expect(customMatch.status).toBe('completed');
+    expect(customMatch.matchTitle).toBe('高尾山');
+
+    // todoSyncEnabled: false always returns layer base style regardless of status
+    expect(
+      resolveGisFeatureVisualStyle(
+        { ...baseLayer, todoSyncEnabled: false },
+        'unregistered'
+      )
+    ).toEqual({
+      color: '#ef4444',
+      opacity: 0.8,
+      fillOpacity: 0.8 * 0.4,
+    });
+
+    // 2. API POST/PATCH validation and persistence
+    const createProjRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'GIS連動テスト', mapType: 'japan' }),
+    });
+    expect(createProjRes.status).toBe(201);
+    const createdProj = ((await createProjRes.json()) as { project: ProjectDetail }).project;
+
+    const feature = {
+      id: 'pt-1',
+      geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+      properties: { name: '東京駅', spot: '駅' },
+    };
+
+    const badPostRes = await app.request(`/api/projects/${createdProj.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '不正完了色',
+        completedColor: 'not-a-color',
+        features: [feature],
+      }),
+    });
+    expect(badPostRes.status).toBe(400);
+
+    const postRes = await app.request(`/api/projects/${createdProj.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '連動レイヤー',
+        color: '#ef4444',
+        completedColor: '#10b981',
+        todoSyncEnabled: true,
+        todoMatchProperty: 'spot',
+        labelProperty: 'name',
+        features: [feature],
+      }),
+    });
+    expect(postRes.status).toBe(201);
+    const afterPost = ((await postRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPost.gisLayers[0].todoSyncEnabled).toBe(true);
+    expect(afterPost.gisLayers[0].completedColor).toBe('#10b981');
+    expect(afterPost.gisLayers[0].todoMatchProperty).toBe('spot');
+
+    const badPatchRes = await app.request(
+      `/api/projects/${createdProj.id}/gis-layers/${afterPost.gisLayers[0].id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ completedColor: '#xyz' }),
+      }
+    );
+    expect(badPatchRes.status).toBe(400);
+
+    const patchRes = await app.request(
+      `/api/projects/${createdProj.id}/gis-layers/${afterPost.gisLayers[0].id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          todoSyncEnabled: false,
+          completedColor: '#0ea5e9',
+          todoMatchProperty: 'name',
+        }),
+      }
+    );
+    expect(patchRes.status).toBe(200);
+    const afterPatch = ((await patchRes.json()) as { project: ProjectDetail }).project;
+    expect(afterPatch.gisLayers[0].todoSyncEnabled).toBe(false);
+    expect(afterPatch.gisLayers[0].completedColor).toBe('#0ea5e9');
+    expect(afterPatch.gisLayers[0].todoMatchProperty).toBe('name');
+
+    // 3. Legacy gis_layers SQLite table migration check
+    const legacyId = 'legacy-gis-layers-project';
+    const legacyPath = path.join(tempDir, `${legacyId}.sqlite`);
+    const db = new DatabaseSync(legacyPath);
+    try {
+      db.exec(`
+        CREATE TABLE project_meta (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          color TEXT NOT NULL DEFAULT '#22c55e',
+          map_type TEXT NOT NULL DEFAULT 'japan',
+          target_count INTEGER NOT NULL DEFAULT 47,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE area_records (
+          area_code TEXT PRIMARY KEY,
+          area_name TEXT NOT NULL,
+          manual_completed INTEGER NOT NULL DEFAULT 1,
+          color TEXT DEFAULT NULL,
+          updated_at TEXT NOT NULL,
+          memo TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE gis_layers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          color TEXT NOT NULL DEFAULT '#ef4444',
+          opacity REAL NOT NULL DEFAULT 0.75,
+          visible INTEGER NOT NULL DEFAULT 1,
+          show_labels INTEGER NOT NULL DEFAULT 1,
+          label_property TEXT NOT NULL DEFAULT 'name',
+          features_json TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO project_meta (id, name, description, color, map_type, target_count, created_at, updated_at)
+        VALUES ('${legacyId}', '旧GISテーブル移行', '', '#22c55e', 'japan', 47, '2026-12-08T00:00:00.000Z', '2026-12-08T00:00:00.000Z');
+        INSERT INTO gis_layers (id, name, color, opacity, visible, show_labels, label_property, features_json, sort_order, created_at)
+        VALUES ('legacy-layer-1', '旧レイヤー', '#ef4444', 0.75, 1, 1, 'name', '[]', 0, '2026-12-08T00:00:00.000Z');
+      `);
+    } finally {
+      db.close();
+    }
+
+    const legacyRes = await app.request(`/api/projects/${legacyId}`);
+    expect(legacyRes.status).toBe(200);
+    const legacyProject = ((await legacyRes.json()) as { project: ProjectDetail }).project;
+    expect(legacyProject.gisLayers).toHaveLength(1);
+    expect(legacyProject.gisLayers[0].todoSyncEnabled).toBe(false);
+    expect(legacyProject.gisLayers[0].completedColor).toBe(DEFAULT_GIS_COMPLETED_COLOR);
+    expect(legacyProject.gisLayers[0].todoMatchProperty).toBe('');
   });
 });

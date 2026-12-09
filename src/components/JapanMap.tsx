@@ -232,6 +232,7 @@ export function JapanMap({
               <GisOverlayLayer
                 layers={gisLayers}
                 projector={projectJapanPoint}
+                records={records}
                 zoom={zoom}
                 baseStrokeWidth={2}
                 basePointRadius={6}

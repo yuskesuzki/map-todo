@@ -750,6 +750,88 @@ export function createApp(
     return c.json({ deleted: true, id });
   });
 
+  function parseGisLayerStyleBody(body: {
+    color?: unknown;
+    opacity?: unknown;
+    visible?: unknown;
+    showLabels?: unknown;
+    labelProperty?: unknown;
+    todoSyncEnabled?: unknown;
+    completedColor?: unknown;
+    todoMatchProperty?: unknown;
+  }):
+    | {
+        ok: true;
+        style: {
+          color?: string;
+          opacity?: number;
+          visible?: boolean;
+          showLabels?: boolean;
+          labelProperty?: string;
+          todoSyncEnabled?: boolean;
+          completedColor?: string;
+          todoMatchProperty?: string;
+        };
+      }
+    | { ok: false; error: string } {
+    if (body.color !== undefined && !isValidHexColor(body.color)) {
+      return { ok: false, error: 'レイヤー配色の形式が不正です' };
+    }
+    if (
+      body.opacity !== undefined &&
+      (typeof body.opacity !== 'number' ||
+        !Number.isFinite(body.opacity) ||
+        body.opacity < 0.1 ||
+        body.opacity > 1)
+    ) {
+      return { ok: false, error: '透過度は0.1〜1.0の範囲で指定してください' };
+    }
+    if (body.visible !== undefined && typeof body.visible !== 'boolean') {
+      return { ok: false, error: '表示フラグの形式が不正です' };
+    }
+    if (body.showLabels !== undefined && typeof body.showLabels !== 'boolean') {
+      return { ok: false, error: 'ラベル表示フラグの形式が不正です' };
+    }
+    if (
+      body.labelProperty !== undefined &&
+      (typeof body.labelProperty !== 'string' || body.labelProperty.length > 100)
+    ) {
+      return { ok: false, error: 'ラベル項目名の形式が不正です' };
+    }
+    if (body.todoSyncEnabled !== undefined && typeof body.todoSyncEnabled !== 'boolean') {
+      return { ok: false, error: 'ToDo連動フラグの形式が不正です' };
+    }
+    if (body.completedColor !== undefined && !isValidHexColor(body.completedColor)) {
+      return { ok: false, error: '完了色の形式が不正です' };
+    }
+    if (
+      body.todoMatchProperty !== undefined &&
+      (typeof body.todoMatchProperty !== 'string' || body.todoMatchProperty.length > 100)
+    ) {
+      return { ok: false, error: 'ToDo照合項目名の形式が不正です' };
+    }
+
+    return {
+      ok: true,
+      style: {
+        color: typeof body.color === 'string' ? body.color : undefined,
+        opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
+        visible: typeof body.visible === 'boolean' ? body.visible : undefined,
+        showLabels: typeof body.showLabels === 'boolean' ? body.showLabels : undefined,
+        labelProperty:
+          typeof body.labelProperty === 'string' ? body.labelProperty : undefined,
+        todoSyncEnabled:
+          typeof body.todoSyncEnabled === 'boolean' ? body.todoSyncEnabled : undefined,
+        completedColor:
+          typeof body.completedColor === 'string' ? body.completedColor : undefined,
+        todoMatchProperty:
+          typeof body.todoMatchProperty === 'string'
+            ? body.todoMatchProperty
+            : undefined,
+      },
+    };
+  }
+
   app.post('/api/projects/:id/gis-layers', async (c) => {
     const id = c.req.param('id');
     if (!isValidProjectId(id)) {
@@ -763,6 +845,9 @@ export function createApp(
       visible?: unknown;
       showLabels?: unknown;
       labelProperty?: unknown;
+      todoSyncEnabled?: unknown;
+      completedColor?: unknown;
+      todoMatchProperty?: unknown;
       features?: unknown;
     };
     try {
@@ -776,18 +861,9 @@ export function createApp(
       return c.json({ error: 'レイヤー名は1〜100文字で入力してください' }, 400);
     }
 
-    if (body.color !== undefined && !isValidHexColor(body.color)) {
-      return c.json({ error: 'レイヤー配色の形式が不正です' }, 400);
-    }
-
-    if (
-      body.opacity !== undefined &&
-      (typeof body.opacity !== 'number' ||
-        !Number.isFinite(body.opacity) ||
-        body.opacity < 0.1 ||
-        body.opacity > 1)
-    ) {
-      return c.json({ error: '透過度は0.1〜1.0の範囲で指定してください' }, 400);
+    const parsedStyle = parseGisLayerStyleBody(body);
+    if (!parsedStyle.ok) {
+      return c.json({ error: parsedStyle.error }, 400);
     }
 
     if (!Array.isArray(body.features) || body.features.length === 0) {
@@ -820,12 +896,7 @@ export function createApp(
 
     const result = createGisLayer(dataDir, id, {
       name,
-      color: typeof body.color === 'string' ? body.color : undefined,
-      opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
-      visible: typeof body.visible === 'boolean' ? body.visible : undefined,
-      showLabels: typeof body.showLabels === 'boolean' ? body.showLabels : undefined,
-      labelProperty:
-        typeof body.labelProperty === 'string' ? body.labelProperty : undefined,
+      ...parsedStyle.style,
       features,
     });
     if (result.status === 'not_found') {
@@ -848,6 +919,9 @@ export function createApp(
       visible?: unknown;
       showLabels?: unknown;
       labelProperty?: unknown;
+      todoSyncEnabled?: unknown;
+      completedColor?: unknown;
+      todoMatchProperty?: unknown;
     };
     try {
       body = await c.req.json();
@@ -860,36 +934,15 @@ export function createApp(
         return c.json({ error: 'レイヤー名は1〜100文字で入力してください' }, 400);
       }
     }
-    if (body.color !== undefined && !isValidHexColor(body.color)) {
-      return c.json({ error: 'レイヤー配色の形式が不正です' }, 400);
-    }
-    if (
-      body.opacity !== undefined &&
-      (typeof body.opacity !== 'number' ||
-        !Number.isFinite(body.opacity) ||
-        body.opacity < 0.1 ||
-        body.opacity > 1)
-    ) {
-      return c.json({ error: '透過度は0.1〜1.0の範囲で指定してください' }, 400);
-    }
-    if (body.visible !== undefined && typeof body.visible !== 'boolean') {
-      return c.json({ error: '表示フラグの形式が不正です' }, 400);
-    }
-    if (body.showLabels !== undefined && typeof body.showLabels !== 'boolean') {
-      return c.json({ error: 'ラベル表示フラグの形式が不正です' }, 400);
-    }
-    if (body.labelProperty !== undefined && typeof body.labelProperty !== 'string') {
-      return c.json({ error: 'ラベル項目名の形式が不正です' }, 400);
+
+    const parsedStyle = parseGisLayerStyleBody(body);
+    if (!parsedStyle.ok) {
+      return c.json({ error: parsedStyle.error }, 400);
     }
 
     const result = updateGisLayer(dataDir, id, layerId, {
       name: typeof body.name === 'string' ? body.name : undefined,
-      color: typeof body.color === 'string' ? body.color : undefined,
-      opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
-      visible: typeof body.visible === 'boolean' ? body.visible : undefined,
-      showLabels: typeof body.showLabels === 'boolean' ? body.showLabels : undefined,
-      labelProperty:
-        typeof body.labelProperty === 'string' ? body.labelProperty : undefined,
+      ...parsedStyle.style,
     });
     if (result.status === 'not_found') {
       return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ListTodo, Sparkles, X } from 'lucide-react';
-import { updateProject } from '../api/client.ts';
+import { updateGisLayer, updateProject } from '../api/client.ts';
 import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
 import {
   buildMergedAreaSettingsForGisTodos,
@@ -167,7 +167,15 @@ export function GisTodoGeneratorDialog({
     setSubmitting(true);
     setError(null);
     try {
-      const updated = await updateProject(project.id, { areaSettings });
+      let updated = await updateProject(project.id, { areaSettings });
+      try {
+        updated = await updateGisLayer(project.id, layer.id, {
+          todoSyncEnabled: true,
+          todoMatchProperty: titleProperty || layer.labelProperty,
+        });
+      } catch {
+        // レイヤー連動設定の自動ON失敗はToDo作成成功を妨げない
+      }
       onProjectUpdated(updated);
       onClose();
     } catch (err) {

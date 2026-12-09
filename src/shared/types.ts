@@ -99,6 +99,9 @@ export interface GisLayer {
   visible: boolean;
   showLabels: boolean;
   labelProperty: string;
+  todoSyncEnabled: boolean;
+  completedColor: string;
+  todoMatchProperty: string;
   features: GisFeature[];
   createdAt: string;
 }
@@ -110,6 +113,9 @@ export interface CreateGisLayerInput {
   visible?: boolean;
   showLabels?: boolean;
   labelProperty?: string;
+  todoSyncEnabled?: boolean;
+  completedColor?: string;
+  todoMatchProperty?: string;
   features: GisFeature[];
 }
 
@@ -120,6 +126,9 @@ export interface UpdateGisLayerInput {
   visible?: boolean;
   showLabels?: boolean;
   labelProperty?: string;
+  todoSyncEnabled?: boolean;
+  completedColor?: string;
+  todoMatchProperty?: string;
 }
 
 export interface ProjectDetail extends ProjectSummary {

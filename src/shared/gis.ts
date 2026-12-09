@@ -3,7 +3,13 @@ import {
   JAPAN_MAP_OKINAWA_PROJECTION,
 } from '../data/japanMapData.ts';
 import type { MunicipalityProjection } from '../data/municipalities/loader.ts';
-import type { GisFeature, GisGeometryType } from './types.ts';
+import type {
+  AreaRecord,
+  GisFeature,
+  GisGeometryType,
+  GisLayer,
+  TodoItem,
+} from './types.ts';
 
 export type LonLat = [number, number];
 export type PointProjector = (lonLat: LonLat) => [number, number];
@@ -355,4 +361,107 @@ export function getFeatureLabel(feature: GisFeature, labelProperty: string): str
   const val = feature.properties[labelProperty];
   if (val === undefined || val === null) return '';
   return String(val).trim();
+}
+
+export const DEFAULT_GIS_COMPLETED_COLOR = '#22c55e';
+export const GIS_UNREGISTERED_COLOR = '#94a3b8';
+
+export type GisFeatureTodoStatus = 'completed' | 'incomplete' | 'unregistered';
+
+export interface GisMatchedTodo {
+  areaCode: string;
+  areaName: string;
+  todo: TodoItem;
+}
+
+export interface GisFeatureTodoMatch {
+  status: GisFeatureTodoStatus;
+  matchTitle: string;
+  matchedTodos: GisMatchedTodo[];
+}
+
+export interface GisFeatureVisualStyle {
+  color: string;
+  opacity: number;
+  fillOpacity: number;
+}
+
+export function buildTodoIndexByTitle(
+  records: Record<string, AreaRecord>
+): Map<string, GisMatchedTodo[]> {
+  const index = new Map<string, GisMatchedTodo[]>();
+  for (const record of Object.values(records)) {
+    for (const todo of record.todos) {
+      const key = todo.title.trim();
+      if (!key) continue;
+      let list = index.get(key);
+      if (!list) {
+        list = [];
+        index.set(key, list);
+      }
+      list.push({
+        areaCode: record.areaCode,
+        areaName: record.areaName,
+        todo,
+      });
+    }
+  }
+  return index;
+}
+
+export function resolveGisFeatureTodoMatch(
+  feature: GisFeature,
+  layer: Pick<GisLayer, 'todoMatchProperty' | 'labelProperty'>,
+  todoIndex: Map<string, GisMatchedTodo[]>,
+  restrictAreaCode?: string
+): GisFeatureTodoMatch {
+  const matchKey = layer.todoMatchProperty.trim() || layer.labelProperty.trim();
+  const matchTitle = getFeatureLabel(feature, matchKey);
+  const allMatches = matchTitle ? todoIndex.get(matchTitle) ?? [] : [];
+  const matchedTodos =
+    restrictAreaCode && allMatches.some((m) => m.areaCode === restrictAreaCode)
+      ? allMatches.filter((m) => m.areaCode === restrictAreaCode)
+      : allMatches;
+
+  if (matchedTodos.length === 0) {
+    return { status: 'unregistered', matchTitle, matchedTodos: [] };
+  }
+  const allCompleted = matchedTodos.every((m) => m.todo.completed);
+  return {
+    status: allCompleted ? 'completed' : 'incomplete',
+    matchTitle,
+    matchedTodos,
+  };
+}
+
+export function resolveGisFeatureVisualStyle(
+  layer: Pick<GisLayer, 'todoSyncEnabled' | 'color' | 'completedColor' | 'opacity'>,
+  status: GisFeatureTodoStatus
+): GisFeatureVisualStyle {
+  if (!layer.todoSyncEnabled) {
+    return {
+      color: layer.color,
+      opacity: layer.opacity,
+      fillOpacity: layer.opacity * 0.4,
+    };
+  }
+  if (status === 'completed') {
+    return {
+      color: layer.completedColor || DEFAULT_GIS_COMPLETED_COLOR,
+      opacity: layer.opacity,
+      fillOpacity: layer.opacity * 0.45,
+    };
+  }
+  if (status === 'incomplete') {
+    return {
+      color: layer.color,
+      opacity: layer.opacity,
+      fillOpacity: layer.opacity * 0.4,
+    };
+  }
+  return {
+    color: GIS_UNREGISTERED_COLOR,
+    opacity: Math.max(0.25, layer.opacity * 0.55),
+    fillOpacity: Math.max(0.1, layer.opacity * 0.2),
+  };
 }

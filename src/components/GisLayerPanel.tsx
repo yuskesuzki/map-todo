@@ -16,7 +16,12 @@ import {
 } from '../api/client.ts';
 import { getAreaUnitLabel } from '../shared/areas.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
-import { parseGeoJsonToFeatures } from '../shared/gis.ts';
+import {
+  buildTodoIndexByTitle,
+  GIS_UNREGISTERED_COLOR,
+  parseGeoJsonToFeatures,
+  resolveGisFeatureTodoMatch,
+} from '../shared/gis.ts';
 import type { GisLayer, ProjectDetail } from '../shared/types.ts';
 import { GisTodoGeneratorDialog } from './GisTodoGeneratorDialog.tsx';
 
@@ -51,6 +56,11 @@ export function GisLayerPanel({
     if (!pendingRawText) return null;
     return parseGeoJsonToFeatures(pendingRawText);
   }, [pendingRawText]);
+
+  const todoIndex = useMemo(
+    () => buildTodoIndexByTitle(project.records),
+    [project.records]
+  );
 
   if (!isOpen) {
     return null;
@@ -365,6 +375,20 @@ export function GisLayerPanel({
                 {layers.map((layer) => {
                   const busy = busyLayerId === layer.id;
                   const propKeys = getLayerPropertyKeys(layer);
+                  const statusCounts = layer.todoSyncEnabled
+                    ? layer.features.reduce(
+                        (acc, feat) => {
+                          const { status } = resolveGisFeatureTodoMatch(
+                            feat,
+                            layer,
+                            todoIndex
+                          );
+                          acc[status] += 1;
+                          return acc;
+                        },
+                        { completed: 0, incomplete: 0, unregistered: 0 }
+                      )
+                    : null;
 
                   return (
                     <div
@@ -487,6 +511,94 @@ export function GisLayerPanel({
                               </option>
                             ))}
                           </select>
+                        )}
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2 text-[11px] text-slate-600">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                            <input
+                              type="checkbox"
+                              disabled={busy}
+                              checked={layer.todoSyncEnabled}
+                              onChange={(e) =>
+                                void handleUpdateLayer(layer.id, {
+                                  todoSyncEnabled: e.target.checked,
+                                })
+                              }
+                              className="h-3.5 w-3.5 rounded border-slate-300 accent-slate-900"
+                            />
+                            ToDo状態連動
+                          </label>
+
+                          {layer.todoSyncEnabled && (
+                            <>
+                              <label className="inline-flex items-center gap-1.5">
+                                <span>完了色</span>
+                                <input
+                                  type="color"
+                                  value={layer.completedColor}
+                                  disabled={busy}
+                                  onChange={(e) =>
+                                    void handleUpdateLayer(layer.id, {
+                                      completedColor: e.target.value,
+                                    })
+                                  }
+                                  aria-label={`${layer.name}の完了色`}
+                                  className="h-5 w-6 cursor-pointer rounded border border-slate-200 bg-white p-0.5"
+                                />
+                              </label>
+
+                              {propKeys.length > 0 && (
+                                <label className="inline-flex items-center gap-1.5">
+                                  <span>照合項目</span>
+                                  <select
+                                    disabled={busy}
+                                    value={layer.todoMatchProperty || layer.labelProperty}
+                                    onChange={(e) =>
+                                      void handleUpdateLayer(layer.id, {
+                                        todoMatchProperty: e.target.value,
+                                      })
+                                    }
+                                    aria-label="ToDo照合項目"
+                                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-700"
+                                  >
+                                    {propKeys.map((k) => (
+                                      <option key={k} value={k}>
+                                        {k}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        {statusCounts && (
+                          <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-slate-600">
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="h-2 w-2 rounded-full border border-black/15"
+                                style={{ backgroundColor: layer.completedColor }}
+                              />
+                              完了 {statusCounts.completed}件
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="h-2 w-2 rounded-full border border-black/15"
+                                style={{ backgroundColor: layer.color }}
+                              />
+                              未完了 {statusCounts.incomplete}件
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="h-2 w-2 rounded-full border border-black/15"
+                                style={{ backgroundColor: GIS_UNREGISTERED_COLOR }}
+                              />
+                              未登録 {statusCounts.unregistered}件
+                            </span>
+                          </div>
                         )}
                       </div>
                     </div>

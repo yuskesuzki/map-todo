@@ -22,6 +22,7 @@
 - **GeoJSON GISレイヤー連携**
   - 任意の GeoJSON（Point / LineString / Polygon 等）を取り込み、日本地図・世界地図・市区町村マップの上に重ねて表示できます。
   - レイヤーごとの色・透過度・表示ON/OFF・ラベル表示・地物クリック時の属性ポップアップに対応し、取り込んだGISデータから都道府県・国別のToDoリストを一括生成できます。
+  - **ToDo状態連動**: レイヤーごとに「ToDo状態連動」を有効にすると、地物のプロパティ（照合項目）とToDoタイトルを自動照合し、完了済み（カスタマイズ可能な完了色）／未完了（レイヤー基本色）／ToDo未登録（グレー・低透過度）で地図上の地物を色分けします。地物ポップアップでも一致したToDoの完了状態を確認できます。
 - **AIエージェント連携（MCPサーバー & REST API）**
   - Model Context Protocol（MCP）サーバー（`server/mcp.ts`）およびエージェント向け REST API（`/api/agent/*`）を備えており、AIエージェントからプロジェクト作成・ToDoの用意・完了更新・残ToDo取得が可能です。
   - ブラウザ画面はウィンドウのフォーカス復帰時に最新状態へ自動同期します。
@@ -93,3 +94,4 @@ npm run mcp
 
 - 提供ツール: `list_projects` / `get_project` / `create_project` / `prepare_area_todos` / `complete_todos` / `get_remaining_todos`
 - REST API（`/api/agent/*`）を利用する場合、環境変数 `API_TOKEN` を設定すると `Authorization: Bearer <API_TOKEN>` による認証が有効になります。
+- 別IPの機器からMCP経由で利用する際の構成メモは [docs/remote-mcp-memo.md](docs/remote-mcp-memo.md) を参照してください。

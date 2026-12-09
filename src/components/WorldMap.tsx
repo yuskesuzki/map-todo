@@ -217,6 +217,7 @@ export function WorldMap({
               <GisOverlayLayer
                 layers={gisLayers}
                 projector={projectWorldPoint}
+                records={records}
                 zoom={zoom}
                 baseStrokeWidth={1.4}
                 basePointRadius={4}

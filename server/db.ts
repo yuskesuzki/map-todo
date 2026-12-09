@@ -139,6 +139,9 @@ function ensureSchema(db: DatabaseSync): void {
       visible INTEGER NOT NULL DEFAULT 1,
       show_labels INTEGER NOT NULL DEFAULT 0,
       label_property TEXT NOT NULL DEFAULT 'name',
+      todo_sync_enabled INTEGER NOT NULL DEFAULT 0,
+      completed_color TEXT NOT NULL DEFAULT '#22c55e',
+      todo_match_property TEXT NOT NULL DEFAULT '',
       features_json TEXT NOT NULL,
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
@@ -197,6 +200,20 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!recordColNames.has('target_date')) {
     db.exec('ALTER TABLE area_records ADD COLUMN target_date TEXT DEFAULT NULL;');
+  }
+
+  const gisCols = db.prepare('PRAGMA table_info(gis_layers)').all() as Array<{
+    name: string;
+  }>;
+  const gisColNames = new Set(gisCols.map((c) => c.name));
+  if (!gisColNames.has('todo_sync_enabled')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN todo_sync_enabled INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!gisColNames.has('completed_color')) {
+    db.exec("ALTER TABLE gis_layers ADD COLUMN completed_color TEXT NOT NULL DEFAULT '#22c55e';");
+  }
+  if (!gisColNames.has('todo_match_property')) {
+    db.exec("ALTER TABLE gis_layers ADD COLUMN todo_match_property TEXT NOT NULL DEFAULT '';");
   }
 
   if (tableExists(db, 'prefecture_records')) {
@@ -403,7 +420,9 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
 
   const gisRows = db
     .prepare(
-      `SELECT id, name, color, opacity, visible, show_labels, label_property, features_json, created_at
+      `SELECT id, name, color, opacity, visible, show_labels, label_property,
+              todo_sync_enabled, completed_color, todo_match_property,
+              features_json, created_at
        FROM gis_layers ORDER BY sort_order ASC, created_at ASC`
     )
     .all() as Array<{
@@ -414,6 +433,9 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
     visible: number;
     show_labels: number;
     label_property: string;
+    todo_sync_enabled: number;
+    completed_color: string;
+    todo_match_property: string;
     features_json: string;
     created_at: string;
   }>;
@@ -436,6 +458,9 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       visible: Boolean(row.visible),
       showLabels: Boolean(row.show_labels),
       labelProperty: row.label_property ?? 'name',
+      todoSyncEnabled: Boolean(row.todo_sync_enabled),
+      completedColor: isValidHexColor(row.completed_color) ? row.completed_color : '#22c55e',
+      todoMatchProperty: row.todo_match_property ?? '',
       features,
       createdAt: row.created_at,
     };
@@ -1175,6 +1200,11 @@ export function createGisLayer(
       const visible = input.visible === false ? 0 : 1;
       const showLabels = input.showLabels ? 1 : 0;
       const labelProperty = (input.labelProperty ?? 'name').trim().slice(0, 100);
+      const todoSyncEnabled = input.todoSyncEnabled ? 1 : 0;
+      const completedColor = isValidHexColor(input.completedColor)
+        ? input.completedColor
+        : '#22c55e';
+      const todoMatchProperty = (input.todoMatchProperty ?? '').trim().slice(0, 100);
       const featuresJson = JSON.stringify(input.features);
 
       const maxOrderRow = db
@@ -1187,8 +1217,9 @@ export function createGisLayer(
         db.prepare(
           `INSERT INTO gis_layers (
              id, name, color, opacity, visible, show_labels, label_property,
+             todo_sync_enabled, completed_color, todo_match_property,
              features_json, sort_order, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           id,
           name,
@@ -1197,6 +1228,9 @@ export function createGisLayer(
           visible,
           showLabels,
           labelProperty,
+          todoSyncEnabled,
+          completedColor,
+          todoMatchProperty,
           featuresJson,
           sortOrder,
           now
@@ -1238,7 +1272,9 @@ export function updateGisLayer(
         .get() as { id: string } | undefined;
       const existing = db
         .prepare(
-          'SELECT id, name, color, opacity, visible, show_labels, label_property FROM gis_layers WHERE id = ?'
+          `SELECT id, name, color, opacity, visible, show_labels, label_property,
+                  todo_sync_enabled, completed_color, todo_match_property
+           FROM gis_layers WHERE id = ?`
         )
         .get(layerId) as
         | {
@@ -1249,6 +1285,9 @@ export function updateGisLayer(
             visible: number;
             show_labels: number;
             label_property: string;
+            todo_sync_enabled: number;
+            completed_color: string;
+            todo_match_property: string;
           }
         | undefined;
       if (!meta || !existing) {
@@ -1277,13 +1316,28 @@ export function updateGisLayer(
         input.labelProperty !== undefined
           ? input.labelProperty.trim().slice(0, 100)
           : existing.label_property;
+      const nextTodoSyncEnabled =
+        input.todoSyncEnabled !== undefined
+          ? input.todoSyncEnabled
+            ? 1
+            : 0
+          : existing.todo_sync_enabled;
+      const nextCompletedColor =
+        input.completedColor !== undefined && isValidHexColor(input.completedColor)
+          ? input.completedColor
+          : existing.completed_color;
+      const nextTodoMatchProperty =
+        input.todoMatchProperty !== undefined
+          ? input.todoMatchProperty.trim().slice(0, 100)
+          : existing.todo_match_property;
       const now = new Date().toISOString();
 
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(
           `UPDATE gis_layers
-           SET name = ?, color = ?, opacity = ?, visible = ?, show_labels = ?, label_property = ?
+           SET name = ?, color = ?, opacity = ?, visible = ?, show_labels = ?, label_property = ?,
+               todo_sync_enabled = ?, completed_color = ?, todo_match_property = ?
            WHERE id = ?`
         ).run(
           nextName,
@@ -1292,6 +1346,9 @@ export function updateGisLayer(
           nextVisible,
           nextShowLabels,
           nextLabelProperty,
+          nextTodoSyncEnabled,
+          nextCompletedColor,
+          nextTodoMatchProperty,
           layerId
         );
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);

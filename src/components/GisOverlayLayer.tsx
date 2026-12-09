@@ -1,10 +1,13 @@
 import { useMemo } from 'react';
 import {
+  buildTodoIndexByTitle,
   getFeatureLabel,
   projectFeatureToSvg,
+  resolveGisFeatureTodoMatch,
+  resolveGisFeatureVisualStyle,
   type PointProjector,
 } from '../shared/gis.ts';
-import type { GisFeature, GisLayer } from '../shared/types.ts';
+import type { AreaRecord, GisFeature, GisLayer } from '../shared/types.ts';
 
 export interface GisFeatureSelection {
   layer: GisLayer;
@@ -15,6 +18,8 @@ export interface GisFeatureSelection {
 
 interface GisOverlayLayerProps {
   layers: GisLayer[];
+  records?: Record<string, AreaRecord>;
+  restrictAreaCode?: string;
   projector: PointProjector;
   zoom: number;
   baseStrokeWidth?: number;
@@ -26,6 +31,8 @@ interface GisOverlayLayerProps {
 
 export function GisOverlayLayer({
   layers,
+  records,
+  restrictAreaCode,
   projector,
   zoom,
   baseStrokeWidth = 1.6,
@@ -38,6 +45,11 @@ export function GisOverlayLayer({
   const strokeWidth = baseStrokeWidth * scaleInv;
   const pointRadius = basePointRadius * scaleInv;
   const fontSize = baseFontSize * scaleInv;
+
+  const todoIndex = useMemo(
+    () => buildTodoIndexByTitle(records ?? {}),
+    [records]
+  );
 
   const projectedLayers = useMemo(() => {
     return layers
@@ -62,6 +74,14 @@ export function GisOverlayLayer({
           {items.map(({ feature, svg }) => {
             const key = `${layer.id}:${feature.id}`;
             const isSelected = selectedFeatureKey === key;
+            const todoMatch = layer.todoSyncEnabled
+              ? resolveGisFeatureTodoMatch(feature, layer, todoIndex, restrictAreaCode)
+              : null;
+            const style = resolveGisFeatureVisualStyle(
+              layer,
+              todoMatch ? todoMatch.status : 'incomplete'
+            );
+
             const handleClick = (e: React.MouseEvent) => {
               e.stopPropagation();
               onSelectFeature?.({
@@ -81,10 +101,10 @@ export function GisOverlayLayer({
                   <path
                     key={`poly-${idx}`}
                     d={d}
-                    fill={layer.color}
-                    fillOpacity={isSelected ? Math.min(1, layer.opacity * 0.7) : layer.opacity * 0.4}
-                    stroke={isSelected ? '#0f172a' : layer.color}
-                    strokeOpacity={layer.opacity}
+                    fill={style.color}
+                    fillOpacity={isSelected ? Math.min(1, style.opacity * 0.7) : style.fillOpacity}
+                    stroke={isSelected ? '#0f172a' : style.color}
+                    strokeOpacity={style.opacity}
                     strokeWidth={isSelected ? strokeWidth * 1.8 : strokeWidth}
                     strokeLinejoin="round"
                     className="cursor-pointer transition-opacity hover:opacity-90"
@@ -97,8 +117,8 @@ export function GisOverlayLayer({
                     key={`line-${idx}`}
                     d={d}
                     fill="none"
-                    stroke={isSelected ? '#0f172a' : layer.color}
-                    strokeOpacity={layer.opacity}
+                    stroke={isSelected ? '#0f172a' : style.color}
+                    strokeOpacity={style.opacity}
                     strokeWidth={isSelected ? strokeWidth * 2.2 : strokeWidth * 1.4}
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -113,8 +133,8 @@ export function GisOverlayLayer({
                     cx={cx}
                     cy={cy}
                     r={isSelected ? pointRadius * 1.35 : pointRadius}
-                    fill={layer.color}
-                    fillOpacity={layer.opacity}
+                    fill={style.color}
+                    fillOpacity={style.opacity}
                     stroke={isSelected ? '#0f172a' : '#ffffff'}
                     strokeWidth={strokeWidth * 0.9}
                     className="cursor-pointer"
