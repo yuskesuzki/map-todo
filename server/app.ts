@@ -20,6 +20,15 @@ import type {
 } from '../src/shared/types.ts';
 import { WORLD_COUNTRY_BY_CODE } from '../src/shared/worldCountries.ts';
 import {
+  agentCompleteTodos,
+  agentCreateProject,
+  agentGetRemainingTodos,
+  agentPrepareAreaTodos,
+  type AgentCompleteTodosInput,
+  type AgentCreateProjectInput,
+  type AgentPrepareAreaTodosInput,
+} from './agentService.ts';
+import {
   createGisLayer,
   createProject,
   deleteAreaRecord,
@@ -388,8 +397,22 @@ function handleDeleteArea(c: Context, dataDir: string, id: string, areaCode: str
   return c.json({ project: result.project });
 }
 
-export function createApp(dataDir: string = getDefaultDataDir()): Hono {
+export function createApp(
+  dataDir: string = getDefaultDataDir(),
+  options: { apiToken?: string } = {}
+): Hono {
   const app = new Hono();
+  const configuredToken = options.apiToken ?? process.env.API_TOKEN;
+
+  app.use('/api/agent/*', async (c, next) => {
+    if (configuredToken) {
+      const auth = c.req.header('Authorization') ?? '';
+      if (auth !== `Bearer ${configuredToken}`) {
+        return c.json({ error: '認証に失敗しました（有効な Bearer トークンが必要です）' }, 401);
+      }
+    }
+    await next();
+  });
 
   app.get('/api/users', (c) => {
     const users = listUsers(dataDir);
@@ -882,6 +905,92 @@ export function createApp(dataDir: string = getDefaultDataDir()): Hono {
       return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
     }
     return c.json({ project: result.project });
+  });
+
+  // --- Agent REST API (/api/agent/*) ---
+  app.get('/api/agent/projects', (c) => {
+    return c.json({ projects: listProjects(dataDir) });
+  });
+
+  app.get('/api/agent/projects/:id', (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    const project = getProject(dataDir, id);
+    if (!project) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project });
+  });
+
+  app.post('/api/agent/projects', async (c) => {
+    let body: AgentCreateProjectInput;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = agentCreateProject(dataDir, body);
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data, 201);
+  });
+
+  app.post('/api/agent/projects/:id/todos', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    let body: AgentPrepareAreaTodosInput;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = agentPrepareAreaTodos(dataDir, id, body);
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  app.post('/api/agent/projects/:id/todos/complete', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    let body: AgentCompleteTodosInput;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = agentCompleteTodos(dataDir, id, body);
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  app.get('/api/agent/projects/:id/todos/remaining', (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    const area = c.req.query('area');
+    const targetOnly = c.req.query('targetOnly') === 'true';
+    const overdueOnly = c.req.query('overdueOnly') === 'true';
+    const result = agentGetRemainingTodos(dataDir, id, {
+      area,
+      targetOnly,
+      overdueOnly,
+    });
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
   });
 
   const distDir = path.resolve(process.cwd(), 'dist');

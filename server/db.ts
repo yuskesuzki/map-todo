@@ -225,6 +225,7 @@ function withProjectDb<T>(
   const dbPath = getProjectDbPath(dataDir, projectId);
   const db = new DatabaseSync(dbPath);
   try {
+    db.exec('PRAGMA busy_timeout = 5000;');
     db.exec('PRAGMA foreign_keys = ON;');
     if (options.requireExistingMeta && !tableExists(db, 'project_meta')) {
       return null as T;

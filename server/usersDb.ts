@@ -36,6 +36,7 @@ function withUsersDb<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = DELETE;
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,

@@ -4,7 +4,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
+import { createMcpServer } from '../server/mcp.ts';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
+import { resolveAreaByQuery } from '../src/shared/areas.ts';
 import {
   blendHexWithWhite,
   getAreaFillIntensity,
@@ -1263,5 +1265,164 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(merged.areaSettings['47'].todos?.map((t) => t.title)).toEqual([
       '那覇市役所',
     ]);
+  });
+
+  it('supports AI agent REST API and MCP server (project creation, area resolution, ToDo prep, completion, remaining query, and API_TOKEN auth)', async () => {
+    // 1. Area resolution
+    expect(resolveAreaByQuery('japan', '13')?.name).toBe('東京都');
+    expect(resolveAreaByQuery('japan', '01')?.name).toBe('北海道');
+    expect(resolveAreaByQuery('japan', '東京')?.code).toBe('13');
+    expect(resolveAreaByQuery('japan', '福岡県')?.code).toBe('40');
+    expect(resolveAreaByQuery('world', 'jpn')?.name).toBe('日本');
+    expect(resolveAreaByQuery('world', '日本')?.code).toBe('JPN');
+    expect(resolveAreaByQuery('japan', '存在しない県')).toBeUndefined();
+
+    // 2. Create project via /api/agent/projects
+    const createRes = await app.request('/api/agent/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'AIエージェント連携テスト',
+        mapType: 'japan',
+        targetAreas: ['東京', '大阪', '福岡'],
+        areas: [
+          {
+            area: '東京都',
+            isTarget: true,
+            targetDate: '2026-12-01', // overdue relative to 2026-12-09
+            todos: [{ title: '新宿視察', memo: '初期メモ' }],
+          },
+          {
+            area: '福岡県',
+            isTarget: true,
+            targetDate: '2026-12-20',
+          },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectDetail }).project;
+    expect(created.targetAreaCodes).toEqual(['13', '27', '40']);
+    expect(created.records['13'].todos).toHaveLength(1);
+    const shinjukuId = created.records['13'].todos[0].id;
+
+    // 3. Prepare more ToDos (append mode skips duplicate '新宿視察')
+    const prepRes = await app.request(`/api/agent/projects/${created.id}/todos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'append',
+        areas: [
+          {
+            area: '東京',
+            todos: [
+              { title: '新宿視察', memo: '重複なのでスキップ' },
+              { title: '渋谷視察', memo: '午後に訪問' },
+            ],
+          },
+          {
+            area: '27',
+            isTarget: true,
+            targetDate: '2026-12-15',
+            todos: [{ title: '梅田視察' }],
+          },
+        ],
+      }),
+    });
+    expect(prepRes.status).toBe(200);
+    const prepData = (await prepRes.json()) as {
+      project: ProjectDetail;
+      addedCount: number;
+      skippedCount: number;
+    };
+    expect(prepData.addedCount).toBe(2);
+    expect(prepData.skippedCount).toBe(1);
+    expect(prepData.project.records['13'].todos).toHaveLength(2);
+
+    // 4. Query remaining ToDos (should include 3 todos sorted by targetDate + Fukuoka as uncompletedTargetArea)
+    const remRes = await app.request(
+      `/api/agent/projects/${created.id}/todos/remaining?targetOnly=true`
+    );
+    expect(remRes.status).toBe(200);
+    const remData = (await remRes.json()) as {
+      remainingTodoCount: number;
+      remainingTodos: Array<{ areaCode: string; title: string; todoId: string }>;
+      uncompletedTargetAreas: Array<{ areaCode: string; areaName: string }>;
+    };
+    expect(remData.remainingTodoCount).toBe(3);
+    expect(remData.remainingTodos.map((t) => `${t.areaCode}:${t.title}`)).toEqual([
+      '13:新宿視察',
+      '13:渋谷視察',
+      '27:梅田視察',
+    ]);
+    expect(remData.uncompletedTargetAreas).toHaveLength(1);
+    expect(remData.uncompletedTargetAreas[0].areaCode).toBe('40');
+
+    // Overdue filter returns only Tokyo (2026-12-01)
+    const overdueRes = await app.request(
+      `/api/agent/projects/${created.id}/todos/remaining?overdueOnly=true`
+    );
+    expect(overdueRes.status).toBe(200);
+    const overdueData = (await overdueRes.json()) as {
+      remainingTodos: Array<{ areaCode: string }>;
+    };
+    expect(overdueData.remainingTodos.every((t) => t.areaCode === '13')).toBe(true);
+
+    // 5. Complete by todoId, by area+title, and completeArea for Fukuoka
+    const compRes = await app.request(
+      `/api/agent/projects/${created.id}/todos/complete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            { todoId: shinjukuId, memo: '完了追記', appendMemo: true },
+            { area: '大阪', title: '梅田視察' },
+            { area: '福岡', completeArea: true, memo: '福岡は直接完了' },
+          ],
+        }),
+      }
+    );
+    expect(compRes.status).toBe(200);
+    const compData = (await compRes.json()) as {
+      project: ProjectDetail;
+      updatedTodoCount: number;
+    };
+    expect(compData.updatedTodoCount).toBe(2);
+    expect(compData.project.records['13'].todos[0].completed).toBe(true);
+    expect(compData.project.records['13'].todos[0].memo).toBe('初期メモ\n完了追記');
+    expect(compData.project.records['13'].todos[0].completedBy?.id).toBe('ai-agent');
+    expect(compData.project.records['27'].isCompleted).toBe(true);
+    expect(compData.project.records['40'].isCompleted).toBe(true);
+    expect(compData.project.records['40'].updatedBy?.name).toBe('AIエージェント');
+
+    // Remaining should now be only 渋谷視察
+    const remAfterRes = await app.request(
+      `/api/agent/projects/${created.id}/todos/remaining`
+    );
+    const remAfter = (await remAfterRes.json()) as {
+      remainingTodoCount: number;
+      remainingTodos: Array<{ title: string }>;
+      uncompletedTargetAreas: Array<unknown>;
+    };
+    expect(remAfter.remainingTodoCount).toBe(1);
+    expect(remAfter.remainingTodos[0].title).toBe('渋谷視察');
+    expect(remAfter.uncompletedTargetAreas).toHaveLength(0);
+
+    // 6. API_TOKEN auth middleware check
+    const authedApp = createApp(tempDir, { apiToken: 'secret-token-123' });
+    const unauthRes = await authedApp.request('/api/agent/projects');
+    expect(unauthRes.status).toBe(401);
+    const authRes = await authedApp.request('/api/agent/projects', {
+      headers: { Authorization: 'Bearer secret-token-123' },
+    });
+    expect(authRes.status).toBe(200);
+    // Browser endpoints remain accessible without token
+    const uiRes = await authedApp.request('/api/projects');
+    expect(uiRes.status).toBe(200);
+
+    // 7. MCP Server instantiation check
+    const mcp = createMcpServer(tempDir);
+    expect(mcp).toBeDefined();
   });
 });

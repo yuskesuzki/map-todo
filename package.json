@@ -9,15 +9,18 @@
     "dev:client": "vite",
     "build": "tsc -b && vite build",
     "start": "NODE_ENV=production tsx server/index.ts",
+    "mcp": "tsx server/mcp.ts",
     "test": "vitest run"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "hono": "^4.7.10",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "react-router-dom": "^7.6.0"
+    "react-router-dom": "^7.6.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",

@@ -1,0 +1,722 @@
+import {
+  getAreasForMapType,
+  getTotalCountForMapType,
+  resolveAreaByQuery,
+} from '../src/shared/areas.ts';
+import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
+import {
+  getDaysUntilTargetDate,
+  getLocalDateTimeInputValue,
+  isValidDateString,
+} from '../src/shared/datetime.ts';
+import type {
+  AreaSettingInput,
+  AreaTodoSettingInput,
+  MapType,
+  ProjectDetail,
+  TodoItem,
+  UserSnapshot,
+} from '../src/shared/types.ts';
+import { createProject, getProject, updateProject, upsertAreaRecord } from './db.ts';
+import { listUsers } from './usersDb.ts';
+
+export const AI_AGENT_USER_SNAPSHOT: UserSnapshot = {
+  id: 'ai-agent',
+  name: 'AIエージェント',
+  icon: '🤖',
+  color: '#6366f1',
+};
+
+export type AgentResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; status: 400 | 404; error: string };
+
+export function resolveActorSnapshot(
+  dataDir: string,
+  actor?: string | null
+): AgentResult<UserSnapshot | null> {
+  if (actor === undefined) {
+    return { ok: true, data: AI_AGENT_USER_SNAPSHOT };
+  }
+  if (actor === null) {
+    return { ok: true, data: null };
+  }
+  const trimmed = actor.trim();
+  if (!trimmed) {
+    return { ok: false, status: 400, error: 'actor に空文字は指定できません' };
+  }
+  if (trimmed === AI_AGENT_USER_SNAPSHOT.id || trimmed === AI_AGENT_USER_SNAPSHOT.name) {
+    return { ok: true, data: AI_AGENT_USER_SNAPSHOT };
+  }
+  const users = listUsers(dataDir);
+  const matched = users.find((u) => u.id === trimmed || u.name === trimmed);
+  if (!matched) {
+    return {
+      ok: false,
+      status: 400,
+      error: `指定された利用者（actor: ${trimmed}）が利用者マスタに見つかりません`,
+    };
+  }
+  return {
+    ok: true,
+    data: {
+      id: matched.id,
+      name: matched.name,
+      icon: matched.icon,
+      color: matched.color,
+    },
+  };
+}
+
+export interface AgentAreaInput {
+  area: string;
+  isTarget?: boolean;
+  targetDate?: string | null;
+  color?: string | null;
+  todos?: Array<{ title: string; memo?: string }>;
+}
+
+export interface AgentCreateProjectInput {
+  name: string;
+  mapType?: MapType;
+  description?: string;
+  color?: string;
+  targetCount?: number;
+  targetAreas?: string[];
+  areas?: AgentAreaInput[];
+}
+
+function validateAndBuildAreaSetting(
+  mapType: MapType,
+  item: AgentAreaInput
+): AgentResult<{ areaCode: string; setting: AreaSettingInput; todos: AreaTodoSettingInput[] }> {
+  const area = resolveAreaByQuery(mapType, item.area);
+  if (!area) {
+    return {
+      ok: false,
+      status: 400,
+      error: `指定されたエリア「${item.area}」が見つかりません`,
+    };
+  }
+
+  let color: string | null | undefined;
+  if (item.color !== undefined) {
+    if (item.color === null || item.color === '') {
+      color = null;
+    } else if (isValidHexColor(item.color)) {
+      color = item.color;
+    } else {
+      return { ok: false, status: 400, error: `エリア「${area.name}」の配色形式が不正です` };
+    }
+  }
+
+  let targetDate: string | null | undefined;
+  if (item.targetDate !== undefined) {
+    if (item.targetDate === null || item.targetDate === '') {
+      targetDate = null;
+    } else if (isValidDateString(item.targetDate)) {
+      targetDate = item.targetDate;
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        error: `エリア「${area.name}」の目標日は YYYY-MM-DD 形式で指定してください`,
+      };
+    }
+  }
+
+  const todos: AreaTodoSettingInput[] = [];
+  if (item.todos !== undefined) {
+    for (const rawTodo of item.todos) {
+      const title = typeof rawTodo.title === 'string' ? rawTodo.title.trim() : '';
+      if (!title) {
+        return {
+          ok: false,
+          status: 400,
+          error: `エリア「${area.name}」に空のToDoタイトルが含まれています`,
+        };
+      }
+      if (title.length > 200) {
+        return {
+          ok: false,
+          status: 400,
+          error: `ToDoタイトルは200文字以内で指定してください（${title.slice(0, 20)}...）`,
+        };
+      }
+      const memo = typeof rawTodo.memo === 'string' ? rawTodo.memo : '';
+      if (memo.length > 1000) {
+        return {
+          ok: false,
+          status: 400,
+          error: `ToDoメモは1000文字以内で指定してください（${title}）`,
+        };
+      }
+      todos.push({ title, memo });
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      areaCode: area.code,
+      setting: {
+        color,
+        isTarget: item.isTarget,
+        targetDate,
+        todos: item.todos !== undefined ? todos : undefined,
+      },
+      todos,
+    },
+  };
+}
+
+export function agentCreateProject(
+  dataDir: string,
+  input: AgentCreateProjectInput
+): AgentResult<{ project: ProjectDetail }> {
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (!name || name.length > 100) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'プロジェクト名は1〜100文字で指定してください',
+    };
+  }
+
+  const mapType: MapType = input.mapType === 'world' ? 'world' : 'japan';
+  if (input.mapType !== undefined && input.mapType !== 'japan' && input.mapType !== 'world') {
+    return { ok: false, status: 400, error: 'mapType は japan または world を指定してください' };
+  }
+
+  const totalCount = getTotalCountForMapType(mapType);
+  let targetCount = totalCount;
+  if (input.targetCount !== undefined) {
+    if (
+      !Number.isInteger(input.targetCount) ||
+      input.targetCount < 1 ||
+      input.targetCount > totalCount
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: `targetCount は1〜${totalCount}の整数で指定してください`,
+      };
+    }
+    targetCount = input.targetCount;
+  }
+
+  let color = DEFAULT_PROJECT_COLOR;
+  if (input.color !== undefined && input.color !== '') {
+    if (!isValidHexColor(input.color)) {
+      return { ok: false, status: 400, error: '配色の形式が不正です（#rrggbb）' };
+    }
+    color = input.color;
+  }
+
+  let targetAreaCodes: string[] | undefined;
+  if (input.targetAreas !== undefined) {
+    const seen = new Set<string>();
+    targetAreaCodes = [];
+    for (const rawArea of input.targetAreas) {
+      const resolved = resolveAreaByQuery(mapType, rawArea);
+      if (!resolved) {
+        return {
+          ok: false,
+          status: 400,
+          error: `targetAreas のエリア「${rawArea}」が見つかりません`,
+        };
+      }
+      if (!seen.has(resolved.code)) {
+        seen.add(resolved.code);
+        targetAreaCodes.push(resolved.code);
+      }
+    }
+  }
+
+  let areaSettings: Record<string, AreaSettingInput> | undefined;
+  if (input.areas !== undefined) {
+    areaSettings = {};
+    for (const areaItem of input.areas) {
+      const parsed = validateAndBuildAreaSetting(mapType, areaItem);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      areaSettings[parsed.data.areaCode] = parsed.data.setting;
+    }
+  }
+
+  const project = createProject(dataDir, {
+    name,
+    description: typeof input.description === 'string' ? input.description.trim() : '',
+    color,
+    mapType,
+    targetCount,
+    targetAreaCodes,
+    areaSettings,
+  });
+
+  return { ok: true, data: { project } };
+}
+
+export interface AgentPrepareAreaTodosInput {
+  mode?: 'append' | 'replace';
+  areas: AgentAreaInput[];
+}
+
+export function agentPrepareAreaTodos(
+  dataDir: string,
+  projectId: string,
+  input: AgentPrepareAreaTodosInput
+): AgentResult<{
+  project: ProjectDetail;
+  addedCount: number;
+  skippedCount: number;
+  updatedAreas: Array<{ areaCode: string; areaName: string; totalTodos: number }>;
+}> {
+  const project = getProject(dataDir, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  const mode = input.mode ?? 'append';
+  if (mode !== 'append' && mode !== 'replace') {
+    return { ok: false, status: 400, error: 'mode は append または replace を指定してください' };
+  }
+
+  if (!Array.isArray(input.areas) || input.areas.length === 0) {
+    return { ok: false, status: 400, error: 'areas は1件以上指定してください' };
+  }
+
+  const areaSettings: Record<string, AreaSettingInput> = {};
+  let addedCount = 0;
+  let skippedCount = 0;
+  const updatedAreaCodes: string[] = [];
+
+  for (const areaItem of input.areas) {
+    const parsed = validateAndBuildAreaSetting(project.mapType, areaItem);
+    if (!parsed.ok) {
+      return parsed;
+    }
+
+    const { areaCode, setting, todos: incomingTodos } = parsed.data;
+    const existingRecord = project.records[areaCode];
+    const existingTodos = existingRecord?.todos ?? [];
+
+    let nextTodos: AreaTodoSettingInput[] | undefined;
+    if (areaItem.todos !== undefined) {
+      if (mode === 'replace') {
+        nextTodos = incomingTodos;
+        addedCount += incomingTodos.length;
+      } else {
+        const seen = new Set(existingTodos.map((t) => t.title.trim()));
+        nextTodos = existingTodos.map((t) => ({
+          id: t.id,
+          title: t.title,
+          memo: t.memo,
+        }));
+        for (const todo of incomingTodos) {
+          if (seen.has(todo.title)) {
+            skippedCount++;
+            continue;
+          }
+          seen.add(todo.title);
+          nextTodos.push(todo);
+          addedCount++;
+        }
+      }
+    }
+
+    const prevSetting = areaSettings[areaCode];
+    areaSettings[areaCode] = {
+      color: setting.color !== undefined ? setting.color : prevSetting?.color,
+      isTarget: setting.isTarget !== undefined ? setting.isTarget : prevSetting?.isTarget,
+      targetDate:
+        setting.targetDate !== undefined ? setting.targetDate : prevSetting?.targetDate,
+      todos: nextTodos !== undefined ? nextTodos : prevSetting?.todos,
+    };
+
+    if (!updatedAreaCodes.includes(areaCode)) {
+      updatedAreaCodes.push(areaCode);
+    }
+  }
+
+  const updated = updateProject(dataDir, projectId, { areaSettings });
+  if (!updated) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  const areaMap = new Map(
+    getAreasForMapType(updated.mapType).map((a) => [a.code, a.name])
+  );
+  const updatedAreas = updatedAreaCodes.map((code) => ({
+    areaCode: code,
+    areaName: areaMap.get(code) ?? code,
+    totalTodos: updated.records[code]?.todos.length ?? 0,
+  }));
+
+  return {
+    ok: true,
+    data: {
+      project: updated,
+      addedCount,
+      skippedCount,
+      updatedAreas,
+    },
+  };
+}
+
+export type AgentCompleteItemInput =
+  | {
+      todoId?: string;
+      area?: string;
+      title?: string;
+      completed?: boolean;
+      memo?: string;
+      appendMemo?: boolean;
+    }
+  | {
+      area: string;
+      completeArea: true;
+      completed?: boolean;
+      memo?: string;
+      appendMemo?: boolean;
+    };
+
+export interface AgentCompleteTodosInput {
+  actor?: string | null;
+  items: AgentCompleteItemInput[];
+}
+
+function mergeMemo(existing: string, incoming: string, append?: boolean): string {
+  if (!append || !existing.trim()) {
+    return incoming.slice(0, 1000);
+  }
+  return `${existing}\n${incoming}`.slice(0, 1000);
+}
+
+export function agentCompleteTodos(
+  dataDir: string,
+  projectId: string,
+  input: AgentCompleteTodosInput
+): AgentResult<{
+  project: ProjectDetail;
+  updatedTodoCount: number;
+  updatedAreaCodes: string[];
+}> {
+  const project = getProject(dataDir, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    return { ok: false, status: 400, error: 'items は1件以上指定してください' };
+  }
+
+  const actorResult = resolveActorSnapshot(dataDir, input.actor);
+  if (!actorResult.ok) {
+    return actorResult;
+  }
+  const actorSnapshot = actorResult.data;
+
+  // Build mutable working state per area so multiple items in the same area accumulate atomically
+  const workingRecords = new Map<
+    string,
+    {
+      memo: string;
+      manualCompleted: boolean;
+      todos: TodoItem[];
+    }
+  >();
+
+  const getWorkingArea = (areaCode: string) => {
+    let entry = workingRecords.get(areaCode);
+    if (!entry) {
+      const rec = project.records[areaCode];
+      entry = {
+        memo: rec?.memo ?? '',
+        manualCompleted: rec?.manualCompleted ?? false,
+        todos: (rec?.todos ?? []).map((t) => ({ ...t })),
+      };
+      workingRecords.set(areaCode, entry);
+    }
+    return entry;
+  };
+
+  const touchedAreas = new Set<string>();
+  let updatedTodoCount = 0;
+
+  for (const item of input.items) {
+    if ('completeArea' in item && item.completeArea) {
+      const area = resolveAreaByQuery(project.mapType, item.area);
+      if (!area) {
+        return {
+          ok: false,
+          status: 400,
+          error: `指定されたエリア「${item.area}」が見つかりません`,
+        };
+      }
+      const working = getWorkingArea(area.code);
+      if (working.todos.length > 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: `エリア「${area.name}」にはToDoが設定されているため、completeArea では完了できません（個別のToDoを完了してください）`,
+        };
+      }
+      working.manualCompleted = item.completed ?? true;
+      if (item.memo !== undefined) {
+        working.memo = mergeMemo(working.memo, item.memo, item.appendMemo);
+      }
+      touchedAreas.add(area.code);
+      continue;
+    }
+
+    const todoItem = item as {
+      todoId?: string;
+      area?: string;
+      title?: string;
+      completed?: boolean;
+      memo?: string;
+      appendMemo?: boolean;
+    };
+
+    let targetAreaCode: string | null = null;
+    let targetTodoIndex = -1;
+
+    if (todoItem.area !== undefined) {
+      const resolved = resolveAreaByQuery(project.mapType, todoItem.area);
+      if (!resolved) {
+        return {
+          ok: false,
+          status: 400,
+          error: `指定されたエリア「${todoItem.area}」が見つかりません`,
+        };
+      }
+      targetAreaCode = resolved.code;
+    }
+
+    if (todoItem.todoId) {
+      const searchCodes = targetAreaCode
+        ? [targetAreaCode]
+        : Object.keys(project.records);
+      for (const code of searchCodes) {
+        const working = getWorkingArea(code);
+        const idx = working.todos.findIndex((t) => t.id === todoItem.todoId);
+        if (idx !== -1) {
+          targetAreaCode = code;
+          targetTodoIndex = idx;
+          break;
+        }
+      }
+      if (targetTodoIndex === -1 || !targetAreaCode) {
+        return {
+          ok: false,
+          status: 400,
+          error: `指定された todoId「${todoItem.todoId}」が見つかりません`,
+        };
+      }
+    } else if (targetAreaCode && typeof todoItem.title === 'string' && todoItem.title.trim()) {
+      const trimmedTitle = todoItem.title.trim();
+      const working = getWorkingArea(targetAreaCode);
+      targetTodoIndex = working.todos.findIndex((t) => t.title.trim() === trimmedTitle);
+      if (targetTodoIndex === -1) {
+        const candidates = working.todos.map((t) => t.title).slice(0, 10);
+        return {
+          ok: false,
+          status: 400,
+          error: `ToDo「${trimmedTitle}」が見つかりません（候補: ${
+            candidates.length > 0 ? candidates.join(', ') : 'なし'
+          }）`,
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        error: 'todoId、または (area と title) を指定してください',
+      };
+    }
+
+    const working = getWorkingArea(targetAreaCode);
+    const targetTodo = working.todos[targetTodoIndex];
+    const nextCompleted = todoItem.completed ?? true;
+    targetTodo.completed = nextCompleted;
+    targetTodo.completedBy = nextCompleted ? actorSnapshot : null;
+    if (todoItem.memo !== undefined) {
+      targetTodo.memo = mergeMemo(targetTodo.memo, todoItem.memo, todoItem.appendMemo);
+    }
+    touchedAreas.add(targetAreaCode);
+    updatedTodoCount++;
+  }
+
+  const nowLocal = getLocalDateTimeInputValue();
+  const updatedAreaCodes = Array.from(touchedAreas);
+  let latestProject: ProjectDetail = project;
+
+  for (const areaCode of updatedAreaCodes) {
+    const working = workingRecords.get(areaCode)!;
+    const res = upsertAreaRecord(dataDir, projectId, areaCode, {
+      updatedAt: nowLocal,
+      memo: working.memo,
+      manualCompleted: working.todos.length === 0 ? working.manualCompleted : false,
+      updatedBy: actorSnapshot,
+      todos: working.todos.map((t) => ({
+        id: t.id,
+        title: t.title,
+        completed: t.completed,
+        memo: t.memo,
+        completedBy: t.completedBy ?? null,
+      })),
+    });
+    if (res.status === 'ok') {
+      latestProject = res.project;
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      project: latestProject,
+      updatedTodoCount,
+      updatedAreaCodes,
+    },
+  };
+}
+
+export interface AgentRemainingTodosQuery {
+  area?: string;
+  targetOnly?: boolean;
+  overdueOnly?: boolean;
+}
+
+export interface RemainingTodoEntry {
+  todoId: string;
+  title: string;
+  memo: string;
+  areaCode: string;
+  areaName: string;
+  isTarget: boolean;
+  targetDate: string | null;
+  daysRemaining: number | null;
+}
+
+export interface UncompletedTargetAreaEntry {
+  areaCode: string;
+  areaName: string;
+  targetDate: string | null;
+  daysRemaining: number | null;
+  memo: string;
+}
+
+function compareTargetDates(a: string | null, b: string | null): number {
+  if (a && b) return a.localeCompare(b);
+  if (a) return -1;
+  if (b) return 1;
+  return 0;
+}
+
+export function agentGetRemainingTodos(
+  dataDir: string,
+  projectId: string,
+  query: AgentRemainingTodosQuery = {}
+): AgentResult<{
+  project: {
+    id: string;
+    name: string;
+    mapType: MapType;
+    completedCount: number;
+    targetCount: number;
+    targetCompletedCount: number;
+    isTargetAchieved: boolean;
+  };
+  remainingTodoCount: number;
+  remainingTodos: RemainingTodoEntry[];
+  uncompletedTargetAreas: UncompletedTargetAreaEntry[];
+}> {
+  const project = getProject(dataDir, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  let filterAreaCode: string | null = null;
+  if (query.area !== undefined && query.area.trim() !== '') {
+    const resolved = resolveAreaByQuery(project.mapType, query.area);
+    if (!resolved) {
+      return {
+        ok: false,
+        status: 400,
+        error: `指定されたエリア「${query.area}」が見つかりません`,
+      };
+    }
+    filterAreaCode = resolved.code;
+  }
+
+  const now = new Date();
+  const areas = getAreasForMapType(project.mapType);
+  const remainingTodos: RemainingTodoEntry[] = [];
+  const uncompletedTargetAreas: UncompletedTargetAreaEntry[] = [];
+
+  for (const area of areas) {
+    if (filterAreaCode && area.code !== filterAreaCode) {
+      continue;
+    }
+    const record = project.records[area.code];
+    const isTarget = Boolean(record?.isTarget);
+    if (query.targetOnly && !isTarget) {
+      continue;
+    }
+
+    const targetDate = record?.targetDate ?? null;
+    const daysRemaining = targetDate ? getDaysUntilTargetDate(targetDate, now) : null;
+    if (query.overdueOnly && (daysRemaining === null || daysRemaining >= 0)) {
+      continue;
+    }
+
+    const todos = record?.todos ?? [];
+    for (const todo of todos) {
+      if (!todo.completed) {
+        remainingTodos.push({
+          todoId: todo.id,
+          title: todo.title,
+          memo: todo.memo ?? '',
+          areaCode: area.code,
+          areaName: area.name,
+          isTarget,
+          targetDate,
+          daysRemaining,
+        });
+      }
+    }
+
+    if (isTarget && !record?.isCompleted && todos.length === 0) {
+      uncompletedTargetAreas.push({
+        areaCode: area.code,
+        areaName: area.name,
+        targetDate,
+        daysRemaining,
+        memo: record?.memo ?? '',
+      });
+    }
+  }
+
+  remainingTodos.sort((a, b) => compareTargetDates(a.targetDate, b.targetDate));
+  uncompletedTargetAreas.sort((a, b) => compareTargetDates(a.targetDate, b.targetDate));
+
+  return {
+    ok: true,
+    data: {
+      project: {
+        id: project.id,
+        name: project.name,
+        mapType: project.mapType,
+        completedCount: project.completedCount,
+        targetCount: project.targetCount,
+        targetCompletedCount: project.targetCompletedCount,
+        isTargetAchieved: project.isTargetAchieved,
+      },
+      remainingTodoCount: remainingTodos.length,
+      remainingTodos,
+      uncompletedTargetAreas,
+    },
+  };
+}

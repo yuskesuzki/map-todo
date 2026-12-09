@@ -32,3 +32,41 @@ export function getTotalCountForMapType(mapType: MapType): number {
 export function getAreaUnitLabel(mapType: MapType): string {
   return mapType === 'world' ? '国・地域' : '都道府県';
 }
+
+/**
+ * Resolves an area by code, full name, or short name (case-insensitive for world codes).
+ */
+export function resolveAreaByQuery(
+  mapType: MapType,
+  rawQuery: string
+): AreaInfo | undefined {
+  const query = rawQuery.trim();
+  if (!query) {
+    return undefined;
+  }
+
+  if (mapType === 'japan') {
+    const normalizedCode = /^\d{1,2}$/.test(query) ? String(Number(query)) : query;
+    const byCode = JAPAN_AREA_BY_CODE[normalizedCode];
+    if (byCode) {
+      return byCode;
+    }
+    return JAPAN_AREAS.find(
+      (area) => area.name === query || area.shortName === query
+    );
+  }
+
+  const upper = query.toUpperCase();
+  const byCode = WORLD_COUNTRY_BY_CODE[upper];
+  if (byCode) {
+    return byCode;
+  }
+  const lower = query.toLowerCase();
+  return WORLD_COUNTRIES.find(
+    (area) =>
+      area.name === query ||
+      area.shortName === query ||
+      area.name.toLowerCase() === lower ||
+      area.shortName.toLowerCase() === lower
+  );
+}

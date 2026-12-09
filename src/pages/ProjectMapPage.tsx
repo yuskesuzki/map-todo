@@ -96,6 +96,51 @@ export function ProjectMapPage() {
     void loadProject();
   }, [loadProject]);
 
+  useEffect(() => {
+    if (!id) {
+      return;
+    }
+    const refreshSilently = async () => {
+      if (
+        selectedAreaCode ||
+        muniMapAreaCode ||
+        settingsOpen ||
+        gisPanelOpen ||
+        dialogSubmitting
+      ) {
+        return;
+      }
+      try {
+        const [detail, userList] = await Promise.all([fetchProject(id), fetchUsers()]);
+        setProject(detail);
+        setUsers(userList);
+      } catch {
+        // Ignore transient background refresh errors
+      }
+    };
+    const handleFocus = () => {
+      void refreshSilently();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSilently();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [
+    id,
+    selectedAreaCode,
+    muniMapAreaCode,
+    settingsOpen,
+    gisPanelOpen,
+    dialogSubmitting,
+  ]);
+
   const handleHoverArea = useCallback(
     (code: string | null, clientX: number, clientY: number) => {
       setHoveredAreaCode(code);
@@ -208,7 +253,10 @@ export function ProjectMapPage() {
         options.push({
           key,
           user: snap,
-          label: `${snap.icon} ${snap.name}（削除済）`,
+          label:
+            snap.id === 'ai-agent'
+              ? `${snap.icon} ${snap.name}`
+              : `${snap.icon} ${snap.name}（削除済）`,
         });
       };
 

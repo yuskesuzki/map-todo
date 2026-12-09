@@ -43,6 +43,35 @@ export function ProjectListPage() {
     void loadProjects();
   }, [loadProjects]);
 
+  useEffect(() => {
+    const refreshSilently = async () => {
+      if (deleteTarget || userMasterOpen || deleting) {
+        return;
+      }
+      try {
+        const [list, userList] = await Promise.all([fetchProjects(), fetchUsers()]);
+        setProjects(list);
+        setUsers(userList);
+      } catch {
+        // Ignore transient background refresh errors
+      }
+    };
+    const handleFocus = () => {
+      void refreshSilently();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSilently();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [deleteTarget, userMasterOpen, deleting]);
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget) {
       return;
