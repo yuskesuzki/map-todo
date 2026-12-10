@@ -32,6 +32,10 @@ import { KanbanColumnsDialog } from '../components/KanbanColumnsDialog.tsx';
 import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
 import { TargetDateBadge } from '../components/TargetDateBadge.tsx';
+import {
+  TodoLocationDialog,
+  type TodoLocationTarget,
+} from '../components/TodoLocationDialog.tsx';
 import { UserBadge } from '../components/UserBadge.tsx';
 import {
   getAreaByCode,
@@ -93,6 +97,8 @@ export function ProjectMapPage() {
   const [settingsInitialAreaCode, setSettingsInitialAreaCode] = useState<string | null>(null);
   const [gisPanelOpen, setGisPanelOpen] = useState(false);
   const [kanbanColumnsOpen, setKanbanColumnsOpen] = useState(false);
+  const [todoLocationTarget, setTodoLocationTarget] =
+    useState<TodoLocationTarget | null>(null);
   const [selectedGisFeature, setSelectedGisFeature] = useState<GisFeatureSelection | null>(null);
 
   const activeUserSnapshot = useMemo<UserSnapshot | null>(() => {
@@ -135,6 +141,7 @@ export function ProjectMapPage() {
         settingsOpen ||
         gisPanelOpen ||
         kanbanColumnsOpen ||
+        Boolean(todoLocationTarget) ||
         dialogSubmitting
       ) {
         return;
@@ -557,6 +564,7 @@ export function ProjectMapPage() {
             onProjectUpdated={(updated) => setProject(updated)}
             onOpenArea={(areaCode) => handleSelectArea(areaCode)}
             onOpenColumnsDialog={() => setKanbanColumnsOpen(true)}
+            onOpenTodoLocation={setTodoLocationTarget}
           />
         </main>
       ) : (
@@ -817,6 +825,7 @@ export function ProjectMapPage() {
         mapType={project.mapType}
         area={selectedArea}
         record={selectedAreaCode ? project.records[selectedAreaCode] : undefined}
+        gisLayers={project.gisLayers}
         kanbanColumns={project.kanbanColumns}
         accentColor={project.color}
         users={users}
@@ -836,6 +845,7 @@ export function ProjectMapPage() {
           setSelectedAreaCode(null);
           setMuniMapAreaCode(code);
         }}
+        onOpenTodoLocation={setTodoLocationTarget}
       />
 
       <MunicipalityMapDialog
@@ -898,6 +908,13 @@ export function ProjectMapPage() {
         records={project.records}
         allLayers={project.gisLayers}
         onClose={() => setSelectedGisFeature(null)}
+      />
+
+      <TodoLocationDialog
+        project={project}
+        target={todoLocationTarget}
+        onClose={() => setTodoLocationTarget(null)}
+        onProjectUpdated={(updated) => setProject(updated)}
       />
     </div>
   );

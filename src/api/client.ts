@@ -2,6 +2,7 @@ import type {
   CreateGisLayerInput,
   CreateProjectInput,
   CreateUserInput,
+  GisFeature,
   MasterUser,
   MoveKanbanTodoInput,
   ProjectDetail,
@@ -186,6 +187,35 @@ export async function moveKanbanTodo(
     {
       method: 'PATCH',
       body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
+export async function upsertGisLayerFeature(
+  projectId: string,
+  layerId: string,
+  feature: GisFeature
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}/features`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(feature),
+    }
+  );
+  return data.project;
+}
+
+export async function deleteGisLayerFeature(
+  projectId: string,
+  layerId: string,
+  featureId: string
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}/features/${encodeURIComponent(featureId)}`,
+    {
+      method: 'DELETE',
     }
   );
   return data.project;

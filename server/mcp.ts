@@ -8,9 +8,11 @@ import {
   agentGetRemainingTodos,
   agentMoveKanbanTodo,
   agentPrepareAreaTodos,
+  agentSetTodoLocation,
   agentUpdateKanbanColumns,
 } from './agentService.ts';
 import { getDefaultDataDir, getProject, isValidProjectId, listProjects } from './db.ts';
+import { geocodeJapaneseAddress, type GeocodeAddressFn } from './geocoder.ts';
 
 function jsonResult(data: unknown) {
   return {
@@ -41,7 +43,11 @@ const areaInputSchema = z.object({
     .describe('設定するToDoリスト'),
 });
 
-export function createMcpServer(dataDir: string = getDefaultDataDir()): McpServer {
+export function createMcpServer(
+  dataDir: string = getDefaultDataDir(),
+  options: { geocodeFn?: GeocodeAddressFn } = {}
+): McpServer {
+  const geocodeFn = options.geocodeFn ?? geocodeJapaneseAddress;
   const server = new McpServer({
     name: 'map-todo',
     version: '1.0.0',
@@ -276,6 +282,62 @@ export function createMcpServer(dataDir: string = getDefaultDataDir()): McpServe
         targetIndex,
         actor,
       });
+      if (!result.ok) {
+        return errorResult(result.error);
+      }
+      return jsonResult(result.data);
+    }
+  );
+
+  server.registerTool(
+    'geocode_address',
+    {
+      description:
+        '日本の住所文字列から緯度・経度および正規化済み住所を取得します（Geolonia住所正規化エンジン使用）。',
+      inputSchema: {
+        address: z.string().describe('検索する日本の住所（例: "東京都港区芝公園4-2-8"）'),
+      },
+    },
+    async ({ address }) => {
+      try {
+        const result = await geocodeFn(address);
+        return jsonResult(result);
+      } catch (err) {
+        return errorResult(
+          err instanceof Error ? err.message : '住所から位置情報を取得できませんでした'
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    'set_todo_location',
+    {
+      description:
+        '指定したToDoに対して住所（または緯度・経度）からGISレイヤーへPoint地物を追加・更新します。既存レイヤーがなければToDo連動レイヤーを自動作成します。',
+      inputSchema: {
+        projectId: z.string().describe('プロジェクトID'),
+        todoId: z.string().optional().describe('ToDoのID（todoId または area+title で指定）'),
+        area: z.string().optional().describe('エリア名・コード（titleで指定する場合は必須）'),
+        title: z.string().optional().describe('ToDoタイトル（完全一致）'),
+        address: z.string().optional().describe('日本の住所文字列（lat/lng未指定時にジオコーディングして座標を取得）'),
+        lat: z.number().optional().describe('緯度（直接指定する場合）'),
+        lng: z.number().optional().describe('経度（直接指定する場合）'),
+        layerId: z.string().optional().describe('追加先の既存GISレイヤーID'),
+        layerName: z.string().optional().describe('追加先または新規作成するGISレイヤー名（デフォルト: "ToDo位置情報"）'),
+        layerColor: z.string().optional().describe('新規レイヤー作成時の配色（#rrggbb）'),
+      },
+    },
+    async ({ projectId, todoId, area, title, address, lat, lng, layerId, layerName, layerColor }) => {
+      if (!isValidProjectId(projectId)) {
+        return errorResult('プロジェクトが見つかりません');
+      }
+      const result = await agentSetTodoLocation(
+        dataDir,
+        projectId,
+        { todoId, area, title, address, lat, lng, layerId, layerName, layerColor },
+        geocodeFn
+      );
       if (!result.ok) {
         return errorResult(result.error);
       }

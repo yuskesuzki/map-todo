@@ -22,6 +22,7 @@ import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../shared/kanban.
 import type {
   AreaInfo,
   AreaRecord,
+  GisLayer,
   KanbanColumn,
   MapType,
   MasterUser,
@@ -30,12 +31,14 @@ import type {
   UserSnapshot,
 } from '../shared/types.ts';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
 interface AreaDialogProps {
   mapType: MapType;
   area: AreaInfo | null;
   record?: AreaRecord;
+  gisLayers?: GisLayer[];
   kanbanColumns?: KanbanColumn[];
   accentColor: string;
   users: MasterUser[];
@@ -48,12 +51,14 @@ interface AreaDialogProps {
   onReset: (areaCode: string) => Promise<void>;
   onOpenAreaSettings?: (areaCode: string) => void;
   onOpenMunicipalityMap?: (areaCode: string) => void;
+  onOpenTodoLocation?: (target: TodoLocationTarget) => void;
 }
 
 export function AreaDialog({
   mapType,
   area,
   record,
+  gisLayers = [],
   kanbanColumns,
   accentColor,
   users,
@@ -66,6 +71,7 @@ export function AreaDialog({
   onReset,
   onOpenAreaSettings,
   onOpenMunicipalityMap,
+  onOpenTodoLocation,
 }: AreaDialogProps) {
   const [updatedAt, setUpdatedAt] = useState('');
   const [memo, setMemo] = useState('');
@@ -457,6 +463,9 @@ export function AreaDialog({
                       visibleTodos.map((todo) => {
                         const isMemoEditing = Boolean(editingMemoTodoIds[todo.id]);
                         const hasMemo = todo.memo.trim().length > 0;
+                        const hasLocation = Boolean(
+                          findTodoGisFeature(gisLayers, todo.id, todo.title)
+                        );
 
                         return (
                           <li
@@ -501,6 +510,32 @@ export function AreaDialog({
                                   size="xs"
                                   className="max-w-[110px] shrink-0"
                                 />
+                              )}
+                              {onOpenTodoLocation && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenTodoLocation({
+                                      todoId: todo.id,
+                                      todoTitle: todo.title,
+                                      areaCode: area.code,
+                                      areaName: area.name,
+                                    })
+                                  }
+                                  title={
+                                    hasLocation
+                                      ? 'GIS位置情報を編集（登録済み）'
+                                      : 'GISレイヤーに位置情報を追加'
+                                  }
+                                  aria-label={`${todo.title}の位置情報を設定`}
+                                  className={`shrink-0 rounded p-1 transition-colors ${
+                                    hasLocation
+                                      ? 'bg-rose-50 text-rose-600 hover:bg-rose-100'
+                                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-600'
+                                  }`}
+                                >
+                                  <MapPin className="h-3.5 w-3.5" />
+                                </button>
                               )}
                               <button
                                 type="button"

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
 import { createMcpServer } from '../server/mcp.ts';
+import { formatGeocodedAddress, getGeocodeLevelLabel } from '../src/api/geocoder.ts';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
 import { resolveAreaByQuery } from '../src/shared/areas.ts';
 import {
@@ -1915,5 +1916,239 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       (t) => t.todoId === 't-tokyo-1'
     );
     expect(tokyo1Remaining?.kanbanColumnName).toBe('レビュー中');
+  });
+
+  it('upserts and deletes individual GIS layer features for ToDo location mapping and formats geocoded addresses', async () => {
+    expect(
+      formatGeocodedAddress({
+        lat: 35.65858,
+        lng: 139.74543,
+        pref: '東京都',
+        city: '港区',
+        town: '芝公園四丁目',
+        addr: '2-8',
+        level: 3,
+      })
+    ).toBe('東京都港区芝公園四丁目2-8');
+    expect(getGeocodeLevelLabel(3)).toBe('町丁目・番地レベルで特定');
+
+    const createProjRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'ToDo位置追加テスト', mapType: 'japan' }),
+    });
+    expect(createProjRes.status).toBe(201);
+    const project = ((await createProjRes.json()) as { project: ProjectDetail }).project;
+
+    const createLayerRes = await app.request(`/api/projects/${project.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'ToDo位置情報',
+        todoSyncEnabled: true,
+        todoMatchProperty: 'name',
+        features: [
+          {
+            id: 'todo-t1',
+            geometry: { type: 'Point', coordinates: [139.74543, 35.65858] },
+            properties: { name: '東京タワー', address: '東京都港区芝公園4-2-8', todoId: 't1' },
+          },
+        ],
+      }),
+    });
+    expect(createLayerRes.status).toBe(201);
+    const withLayer = ((await createLayerRes.json()) as { project: ProjectDetail }).project;
+    const layerId = withLayer.gisLayers[0].id;
+
+    // 1. Add a new feature to existing layer
+    const addFeatRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layerId}/features`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'todo-t2',
+          geometry: { type: 'Point', coordinates: [139.8107, 35.71006] },
+          properties: { name: '東京スカイツリー', address: '東京都墨田区押上1-1-2', todoId: 't2' },
+        }),
+      }
+    );
+    expect(addFeatRes.status).toBe(200);
+    const afterAdd = ((await addFeatRes.json()) as { project: ProjectDetail }).project;
+    expect(afterAdd.gisLayers[0].features).toHaveLength(2);
+
+    // 2. Update existing feature (upsert by id)
+    const updateFeatRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layerId}/features`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'todo-t1',
+          geometry: { type: 'Point', coordinates: [139.7455, 35.6586] },
+          properties: { name: '東京タワー', address: '東京都港区芝公園4-2-8（更新）', todoId: 't1' },
+        }),
+      }
+    );
+    expect(updateFeatRes.status).toBe(200);
+    const afterUpdate = ((await updateFeatRes.json()) as { project: ProjectDetail }).project;
+    expect(afterUpdate.gisLayers[0].features).toHaveLength(2);
+    expect(afterUpdate.gisLayers[0].features[0].properties.address).toBe(
+      '東京都港区芝公園4-2-8（更新）'
+    );
+
+    // 3. Reject invalid geometry
+    const invalidRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layerId}/features`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'todo-bad',
+          geometry: { type: 'Point', coordinates: [999, 999] },
+          properties: {},
+        }),
+      }
+    );
+    expect(invalidRes.status).toBe(400);
+
+    // 4. Delete feature
+    const delFeatRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${layerId}/features/todo-t2`,
+      { method: 'DELETE' }
+    );
+    expect(delFeatRes.status).toBe(200);
+    const afterDel = ((await delFeatRes.json()) as { project: ProjectDetail }).project;
+    expect(afterDel.gisLayers[0].features).toHaveLength(1);
+    expect(afterDel.gisLayers[0].features[0].id).toBe('todo-t1');
+  });
+
+  it('supports MCP geocode_address and set_todo_location tools', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'MCPジオコーダーテスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            todos: [
+              { id: 'mcp-t1', title: '東京タワー' },
+              { id: 'mcp-t2', title: '浅草寺' },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const project = ((await createRes.json()) as { project: ProjectDetail }).project;
+
+    const mockGeocodeFn = async (address: string) => {
+      if (address.includes('芝公園')) {
+        return {
+          lat: 35.65858,
+          lng: 139.74543,
+          pref: '東京都',
+          city: '港区',
+          town: '芝公園四丁目',
+          addr: '2-8',
+          level: 3,
+          formattedAddress: '東京都港区芝公園四丁目2-8',
+        };
+      }
+      if (address.includes('浅草')) {
+        return {
+          lat: 35.71476,
+          lng: 139.79665,
+          pref: '東京都',
+          city: '台東区',
+          town: '浅草二丁目',
+          addr: '3-1',
+          level: 3,
+          formattedAddress: '東京都台東区浅草二丁目3-1',
+        };
+      }
+      throw new Error('住所が見つかりません');
+    };
+
+    const mcp = createMcpServer(tempDir, { geocodeFn: mockGeocodeFn });
+    const tools = (
+      mcp as unknown as {
+        _registeredTools: Record<
+          string,
+          {
+            handler: (
+              args: Record<string, unknown>,
+              extra: unknown
+            ) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+          }
+        >;
+      }
+    )._registeredTools;
+
+    // 1. geocode_address
+    const geoRes = await tools.geocode_address.handler(
+      { address: '東京都港区芝公園4-2-8' },
+      {}
+    );
+    expect(geoRes.isError).toBeFalsy();
+    const geoData = JSON.parse(geoRes.content[0].text) as {
+      lat: number;
+      lng: number;
+      formattedAddress: string;
+    };
+    expect(geoData.lat).toBe(35.65858);
+    expect(geoData.lng).toBe(139.74543);
+    expect(geoData.formattedAddress).toBe('東京都港区芝公園四丁目2-8');
+
+    // 2. set_todo_location -> auto-creates ToDo-synced GIS layer
+    const setRes1 = await tools.set_todo_location.handler(
+      {
+        projectId: project.id,
+        area: '東京',
+        title: '東京タワー',
+        address: '東京都港区芝公園4-2-8',
+      },
+      {}
+    );
+    expect(setRes1.isError).toBeFalsy();
+    const set1Data = JSON.parse(setRes1.content[0].text) as {
+      project: ProjectDetail;
+      layerId: string;
+    };
+    expect(set1Data.project.gisLayers).toHaveLength(1);
+    expect(set1Data.project.gisLayers[0].name).toBe('ToDo位置情報');
+    expect(set1Data.project.gisLayers[0].todoSyncEnabled).toBe(true);
+    expect(set1Data.project.gisLayers[0].features[0].geometry.coordinates).toEqual([
+      139.74543,
+      35.65858,
+    ]);
+
+    // 3. set_todo_location on second ToDo -> adds to existing synced layer
+    const setRes2 = await tools.set_todo_location.handler(
+      {
+        projectId: project.id,
+        todoId: 'mcp-t2',
+        address: '東京都台東区浅草2-3-1',
+      },
+      {}
+    );
+    expect(setRes2.isError).toBeFalsy();
+    const set2Data = JSON.parse(setRes2.content[0].text) as {
+      project: ProjectDetail;
+    };
+    expect(set2Data.project.gisLayers).toHaveLength(1);
+    expect(set2Data.project.gisLayers[0].features).toHaveLength(2);
+
+    // 4. Unknown address -> returns error
+    const badRes = await tools.set_todo_location.handler(
+      {
+        projectId: project.id,
+        todoId: 'mcp-t1',
+        address: '存在しない住所',
+      },
+      {}
+    );
+    expect(badRes.isError).toBe(true);
   });
 });

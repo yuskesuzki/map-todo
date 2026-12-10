@@ -26,17 +26,21 @@ import {
   agentGetRemainingTodos,
   agentMoveKanbanTodo,
   agentPrepareAreaTodos,
+  agentSetTodoLocation,
   agentUpdateKanbanColumns,
   type AgentCompleteTodosInput,
   type AgentCreateProjectInput,
   type AgentMoveKanbanTodoInput,
   type AgentPrepareAreaTodosInput,
+  type AgentSetTodoLocationInput,
 } from './agentService.ts';
+import { geocodeJapaneseAddress } from './geocoder.ts';
 import {
   createGisLayer,
   createProject,
   deleteAreaRecord,
   deleteGisLayer,
+  deleteGisLayerFeature,
   deleteProject,
   getDefaultDataDir,
   getProject,
@@ -46,6 +50,7 @@ import {
   updateGisLayer,
   updateProject,
   upsertAreaRecord,
+  upsertGisLayerFeature,
 } from './db.ts';
 import {
   createUser,
@@ -1113,6 +1118,56 @@ export function createApp(
     return c.json({ project: result.project });
   });
 
+  app.put('/api/projects/:id/gis-layers/:layerId/features', async (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    if (!isValidProjectId(id) || !isValidProjectId(layerId)) {
+      return c.json({ error: 'レイヤーが見つかりません' }, 404);
+    }
+
+    let body: { id?: unknown; geometry?: unknown; properties?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const normalizedGeom = normalizeGeometry(body.geometry);
+    if (!normalizedGeom) {
+      return c.json({ error: 'サポートされていないまたは不正なジオメトリです' }, 400);
+    }
+
+    const featId =
+      typeof body.id === 'string' && body.id.trim()
+        ? body.id.trim().slice(0, 128)
+        : `feat-${Date.now()}`;
+    const props =
+      body.properties && typeof body.properties === 'object' && !Array.isArray(body.properties)
+        ? (body.properties as Record<string, unknown>)
+        : {};
+
+    const result = upsertGisLayerFeature(dataDir, id, layerId, {
+      id: featId,
+      geometry: normalizedGeom,
+      properties: props,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
+  });
+
+  app.delete('/api/projects/:id/gis-layers/:layerId/features/:featureId', (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    const featureId = c.req.param('featureId');
+    const result = deleteGisLayerFeature(dataDir, id, layerId, featureId);
+    if (result.status === 'not_found') {
+      return c.json({ error: '地物またはレイヤーが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
+  });
+
   // --- Agent REST API (/api/agent/*) ---
   app.get('/api/agent/projects', (c) => {
     return c.json({ projects: listProjects(dataDir) });
@@ -1229,6 +1284,42 @@ export function createApp(
       return c.json({ error: '不正なJSONリクエストです' }, 400);
     }
     const result = agentMoveKanbanTodo(dataDir, id, body);
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  app.get('/api/agent/geocode', async (c) => {
+    const address = c.req.query('address') ?? '';
+    try {
+      const result = await geocodeJapaneseAddress(address);
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : '住所から位置情報を取得できませんでした',
+        },
+        400
+      );
+    }
+  });
+
+  app.post('/api/agent/projects/:id/todos/location', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    let body: AgentSetTodoLocationInput;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = await agentSetTodoLocation(dataDir, id, body);
     if (!result.ok) {
       return c.json({ error: result.error }, result.status);
     }

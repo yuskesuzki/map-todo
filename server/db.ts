@@ -1823,3 +1823,141 @@ export function moveKanbanTodo(
     { requireExistingMeta: true }
   );
 }
+
+export function upsertGisLayerFeature(
+  dataDir: string,
+  projectId: string,
+  layerId: string,
+  feature: GisFeature
+): GisMutationResult {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) {
+        return { status: 'not_found' };
+      }
+
+      const layerRow = db
+        .prepare('SELECT features_json FROM gis_layers WHERE id = ?')
+        .get(layerId) as { features_json: string } | undefined;
+      if (!layerRow) {
+        return { status: 'not_found' };
+      }
+
+      let features: GisFeature[] = [];
+      try {
+        const parsed = JSON.parse(layerRow.features_json);
+        if (Array.isArray(parsed)) {
+          features = parsed as GisFeature[];
+        }
+      } catch {
+        features = [];
+      }
+
+      const existingIdx = features.findIndex((f) => f.id === feature.id);
+      if (existingIdx >= 0) {
+        features[existingIdx] = feature;
+      } else {
+        features.push(feature);
+      }
+
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE gis_layers SET features_json = ? WHERE id = ?').run(
+          JSON.stringify(features),
+          layerId
+        );
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
+}
+
+export function deleteGisLayerFeature(
+  dataDir: string,
+  projectId: string,
+  layerId: string,
+  featureId: string
+): GisMutationResult {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) {
+        return { status: 'not_found' };
+      }
+
+      const layerRow = db
+        .prepare('SELECT features_json FROM gis_layers WHERE id = ?')
+        .get(layerId) as { features_json: string } | undefined;
+      if (!layerRow) {
+        return { status: 'not_found' };
+      }
+
+      let features: GisFeature[] = [];
+      try {
+        const parsed = JSON.parse(layerRow.features_json);
+        if (Array.isArray(parsed)) {
+          features = parsed as GisFeature[];
+        }
+      } catch {
+        features = [];
+      }
+
+      const nextFeatures = features.filter((f) => f.id !== featureId);
+      if (nextFeatures.length === features.length) {
+        return { status: 'not_found' };
+      }
+
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE gis_layers SET features_json = ? WHERE id = ?').run(
+          JSON.stringify(nextFeatures),
+          layerId
+        );
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
+}

@@ -12,6 +12,7 @@ import {
 import type {
   AreaSettingInput,
   AreaTodoSettingInput,
+  GisFeature,
   KanbanColumnInput,
   MapType,
   ProjectDetail,
@@ -19,12 +20,19 @@ import type {
   UserSnapshot,
 } from '../src/shared/types.ts';
 import {
+  createGisLayer,
   createProject,
   getProject,
   moveKanbanTodo,
   updateProject,
   upsertAreaRecord,
+  upsertGisLayerFeature,
 } from './db.ts';
+import {
+  geocodeJapaneseAddress,
+  type GeocodeAddressFn,
+  type ServerGeocodeResult,
+} from './geocoder.ts';
 import { listUsers } from './usersDb.ts';
 
 export const AI_AGENT_USER_SNAPSHOT: UserSnapshot = {
@@ -872,6 +880,216 @@ export function agentMoveKanbanTodo(
       project: moved.project,
       movedTodoId: resolvedTodoId,
       targetColumnId: targetCol.id,
+    },
+  };
+}
+
+export interface AgentSetTodoLocationInput {
+  todoId?: string;
+  area?: string;
+  title?: string;
+  address?: string;
+  lat?: number;
+  lng?: number;
+  layerId?: string;
+  layerName?: string;
+  layerColor?: string;
+}
+
+export async function agentSetTodoLocation(
+  dataDir: string,
+  projectId: string,
+  input: AgentSetTodoLocationInput,
+  geocodeFn: GeocodeAddressFn = geocodeJapaneseAddress
+): Promise<
+  AgentResult<{
+    project: ProjectDetail;
+    layerId: string;
+    feature: GisFeature;
+    geocoded: ServerGeocodeResult | null;
+  }>
+> {
+  const project = getProject(dataDir, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  let matchedTodo: TodoItem | undefined;
+  let matchedAreaCode = '';
+  let matchedAreaName = '';
+
+  const trimmedTodoId = input.todoId?.trim() ?? '';
+  if (trimmedTodoId) {
+    for (const record of Object.values(project.records)) {
+      const found = record.todos.find((t) => t.id === trimmedTodoId);
+      if (found) {
+        matchedTodo = found;
+        matchedAreaCode = record.areaCode;
+        matchedAreaName = record.areaName;
+        break;
+      }
+    }
+    if (!matchedTodo) {
+      return {
+        ok: false,
+        status: 404,
+        error: `指定されたToDo（todoId: ${trimmedTodoId}）が見つかりません`,
+      };
+    }
+  } else {
+    if (!input.area || !input.title) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'todoId または area + title を指定してください',
+      };
+    }
+    const area = resolveAreaByQuery(project.mapType, input.area);
+    if (!area) {
+      return {
+        ok: false,
+        status: 400,
+        error: `指定されたエリア「${input.area}」が見つかりません`,
+      };
+    }
+    const record = project.records[area.code];
+    const found = record?.todos.find((t) => t.title === input.title!.trim());
+    if (!found) {
+      return {
+        ok: false,
+        status: 404,
+        error: `エリア「${area.name}」にToDo「${input.title}」が見つかりません`,
+      };
+    }
+    matchedTodo = found;
+    matchedAreaCode = area.code;
+    matchedAreaName = area.name;
+  }
+
+  let lat: number;
+  let lng: number;
+  let geocoded: ServerGeocodeResult | null = null;
+  const trimmedAddress = input.address?.trim() ?? '';
+
+  if (typeof input.lat === 'number' && typeof input.lng === 'number') {
+    if (
+      !Number.isFinite(input.lat) ||
+      !Number.isFinite(input.lng) ||
+      input.lat < -90 ||
+      input.lat > 90 ||
+      input.lng < -180 ||
+      input.lng > 180
+    ) {
+      return { ok: false, status: 400, error: '緯度・経度の範囲が不正です' };
+    }
+    lat = input.lat;
+    lng = input.lng;
+  } else if (trimmedAddress) {
+    try {
+      geocoded = await geocodeFn(trimmedAddress);
+      lat = geocoded.lat;
+      lng = geocoded.lng;
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          err instanceof Error
+            ? err.message
+            : '住所から位置情報を取得できませんでした',
+      };
+    }
+  } else {
+    return {
+      ok: false,
+      status: 400,
+      error: 'address または lat と lng の両方を指定してください',
+    };
+  }
+
+  if (input.layerColor !== undefined && !isValidHexColor(input.layerColor)) {
+    return { ok: false, status: 400, error: 'レイヤーの配色形式が不正です' };
+  }
+
+  let targetLayer = input.layerId
+    ? project.gisLayers.find((l) => l.id === input.layerId)
+    : undefined;
+  if (input.layerId && !targetLayer) {
+    return { ok: false, status: 404, error: '指定されたGISレイヤーが見つかりません' };
+  }
+
+  if (!targetLayer && input.layerName?.trim()) {
+    targetLayer = project.gisLayers.find(
+      (l) => l.name === input.layerName!.trim()
+    );
+  }
+  if (!targetLayer && !input.layerName?.trim()) {
+    targetLayer =
+      project.gisLayers.find((l) => l.todoSyncEnabled) ?? project.gisLayers[0];
+  }
+
+  const existingFeature = targetLayer?.features.find(
+    (f) => f.id === `todo-${matchedTodo!.id}` || f.properties?.todoId === matchedTodo!.id
+  );
+  const feature: GisFeature = {
+    id: existingFeature?.id ?? `todo-${matchedTodo.id}`,
+    geometry: {
+      type: 'Point',
+      coordinates: [lng, lat],
+    },
+    properties: {
+      ...(existingFeature?.properties ?? {}),
+      name: matchedTodo.title,
+      address: trimmedAddress || geocoded?.formattedAddress || '',
+      ...(geocoded?.formattedAddress
+        ? { geocodedAddress: geocoded.formattedAddress }
+        : {}),
+      areaCode: matchedAreaCode,
+      areaName: matchedAreaName,
+      todoId: matchedTodo.id,
+    },
+  };
+
+  if (targetLayer) {
+    const res = upsertGisLayerFeature(dataDir, projectId, targetLayer.id, feature);
+    if (res.status !== 'ok') {
+      return { ok: false, status: 404, error: 'GISレイヤーの更新に失敗しました' };
+    }
+    return {
+      ok: true,
+      data: {
+        project: res.project,
+        layerId: targetLayer.id,
+        feature,
+        geocoded,
+      },
+    };
+  }
+
+  const layerName = input.layerName?.trim() || 'ToDo位置情報';
+  const createRes = createGisLayer(dataDir, projectId, {
+    name: layerName,
+    color: input.layerColor ?? '#ef4444',
+    opacity: 0.85,
+    visible: true,
+    showLabels: true,
+    labelProperty: 'name',
+    todoSyncEnabled: true,
+    todoMatchProperty: 'name',
+    features: [feature],
+  });
+  if (createRes.status !== 'ok') {
+    return { ok: false, status: 404, error: 'GISレイヤーの作成に失敗しました' };
+  }
+  const createdLayer =
+    createRes.project.gisLayers[createRes.project.gisLayers.length - 1];
+  return {
+    ok: true,
+    data: {
+      project: createRes.project,
+      layerId: createdLayer.id,
+      feature,
+      geocoded,
     },
   };
 }

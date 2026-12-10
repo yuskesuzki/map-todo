@@ -22,6 +22,7 @@ import type {
   UserSnapshot,
 } from '../shared/types.ts';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
 interface KanbanBoardProps {
@@ -30,6 +31,7 @@ interface KanbanBoardProps {
   onProjectUpdated: (updated: ProjectDetail) => void;
   onOpenArea: (areaCode: string) => void;
   onOpenColumnsDialog: () => void;
+  onOpenTodoLocation?: (target: TodoLocationTarget) => void;
 }
 
 interface KanbanCardItem {
@@ -47,6 +49,7 @@ export function KanbanBoard({
   onProjectUpdated,
   onOpenArea,
   onOpenColumnsDialog,
+  onOpenTodoLocation,
 }: KanbanBoardProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [areaFilter, setAreaFilter] = useState<string>('all');
@@ -660,21 +663,59 @@ export function KanbanBoard({
                           )}
 
                           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2">
-                            <button
-                              type="button"
-                              onClick={() => onOpenArea(item.areaCode)}
-                              className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-200"
-                            >
-                              <span
-                                className="h-2 w-2 rounded-full"
-                                style={{
-                                  backgroundColor:
-                                    item.areaColor || project.color,
-                                }}
-                              />
-                              <MapPin className="h-2.5 w-2.5 text-slate-400" />
-                              {item.areaName}
-                            </button>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onOpenArea(item.areaCode)}
+                                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-200"
+                              >
+                                <span
+                                  className="h-2 w-2 rounded-full"
+                                  style={{
+                                    backgroundColor:
+                                      item.areaColor || project.color,
+                                  }}
+                                />
+                                {item.areaName}
+                              </button>
+
+                              {onOpenTodoLocation && (() => {
+                                const hasLocation = Boolean(
+                                  findTodoGisFeature(
+                                    project.gisLayers,
+                                    item.todo.id,
+                                    item.todo.title
+                                  )
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenTodoLocation({
+                                        todoId: item.todo.id,
+                                        todoTitle: item.todo.title,
+                                        areaCode: item.areaCode,
+                                        areaName: item.areaName,
+                                      })
+                                    }
+                                    title={
+                                      hasLocation
+                                        ? 'GIS位置情報を編集（登録済み）'
+                                        : 'GISレイヤーに位置情報を追加'
+                                    }
+                                    aria-label={`${item.todo.title}の位置情報を設定`}
+                                    className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                                      hasLocation
+                                        ? 'bg-rose-50 text-rose-600 hover:bg-rose-100'
+                                        : 'bg-slate-50 text-slate-400 hover:bg-slate-100 hover:text-slate-600'
+                                    }`}
+                                  >
+                                    <MapPin className="h-3 w-3" />
+                                    {hasLocation && <span>GIS</span>}
+                                  </button>
+                                );
+                              })()}
+                            </div>
 
                             <div className="flex items-center gap-1.5">
                               {item.targetDate && (
