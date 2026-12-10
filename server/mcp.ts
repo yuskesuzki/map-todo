@@ -6,7 +6,9 @@ import {
   agentCompleteTodos,
   agentCreateProject,
   agentGetRemainingTodos,
+  agentMoveKanbanTodo,
   agentPrepareAreaTodos,
+  agentUpdateKanbanColumns,
 } from './agentService.ts';
 import { getDefaultDataDir, getProject, isValidProjectId, listProjects } from './db.ts';
 
@@ -197,6 +199,82 @@ export function createMcpServer(dataDir: string = getDefaultDataDir()): McpServe
         area,
         targetOnly,
         overdueOnly,
+      });
+      if (!result.ok) {
+        return errorResult(result.error);
+      }
+      return jsonResult(result.data);
+    }
+  );
+
+  server.registerTool(
+    'update_kanban_columns',
+    {
+      description:
+        'プロジェクトのカンバン列（名前・色・完了扱い・並び順）をカスタマイズします。既存の列が削除された場合、その列のToDoは自動的に別の列へ移動します。',
+      inputSchema: {
+        projectId: z.string().describe('プロジェクトID'),
+        columns: z
+          .array(
+            z.object({
+              id: z.string().optional().describe('既存列のID（更新時に指定、新規は省略）'),
+              name: z.string().describe('列名（1〜40文字）'),
+              color: z.string().optional().describe('列カラー（#rrggbb）'),
+              isDone: z.boolean().optional().describe('完了扱いの列にする場合は true'),
+            })
+          )
+          .min(1)
+          .max(20)
+          .describe('設定するカンバン列の配列（並び順どおり）'),
+      },
+    },
+    async ({ projectId, columns }) => {
+      if (!isValidProjectId(projectId)) {
+        return errorResult('プロジェクトが見つかりません');
+      }
+      const result = agentUpdateKanbanColumns(dataDir, projectId, columns);
+      if (!result.ok) {
+        return errorResult(result.error);
+      }
+      return jsonResult(result.data);
+    }
+  );
+
+  server.registerTool(
+    'move_kanban_todo',
+    {
+      description:
+        'ToDoを指定したカンバン列（状態）と表示位置（優先順位）へ移動します。完了扱いの列へ移動すると自動で完了状態になります。',
+      inputSchema: {
+        projectId: z.string().describe('プロジェクトID'),
+        todoId: z.string().optional().describe('ToDoのID（todoId または area+title で指定）'),
+        area: z.string().optional().describe('エリア名・コード（titleで指定する場合は必須）'),
+        title: z.string().optional().describe('ToDoタイトル（完全一致）'),
+        targetColumn: z.string().describe('移動先のカンバン列IDまたは列名（例: "進行中", "done"）'),
+        targetIndex: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('移動先列内での表示順（0が最優先。省略時は末尾に追加）'),
+        actor: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('記録者（完了列への移動時、省略時は 🤖 AIエージェント）'),
+      },
+    },
+    async ({ projectId, todoId, area, title, targetColumn, targetIndex, actor }) => {
+      if (!isValidProjectId(projectId)) {
+        return errorResult('プロジェクトが見つかりません');
+      }
+      const result = agentMoveKanbanTodo(dataDir, projectId, {
+        todoId,
+        area,
+        title,
+        targetColumn,
+        targetIndex,
+        actor,
       });
       if (!result.ok) {
         return errorResult(result.error);

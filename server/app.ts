@@ -14,6 +14,7 @@ import type {
   AreaSettingInput,
   AreaTodoSettingInput,
   GisFeature,
+  KanbanColumnInput,
   MapType,
   UpsertAreaTodoInput,
   UserSnapshot,
@@ -23,9 +24,12 @@ import {
   agentCompleteTodos,
   agentCreateProject,
   agentGetRemainingTodos,
+  agentMoveKanbanTodo,
   agentPrepareAreaTodos,
+  agentUpdateKanbanColumns,
   type AgentCompleteTodosInput,
   type AgentCreateProjectInput,
+  type AgentMoveKanbanTodoInput,
   type AgentPrepareAreaTodosInput,
 } from './agentService.ts';
 import {
@@ -38,6 +42,7 @@ import {
   getProject,
   isValidProjectId,
   listProjects,
+  moveKanbanTodo,
   updateGisLayer,
   updateProject,
   upsertAreaRecord,
@@ -126,6 +131,8 @@ function parseTodosBody(
       completed?: unknown;
       memo?: unknown;
       completedBy?: unknown;
+      kanbanColumnId?: unknown;
+      kanbanOrder?: unknown;
     };
     const title = typeof obj.title === 'string' ? obj.title.trim() : '';
     if (!title) {
@@ -146,6 +153,15 @@ function parseTodosBody(
     if (typeof obj.memo === 'string' && obj.memo.length > 1000) {
       return { ok: false, error: 'ToDo項目のメモは1000文字以内で入力してください' };
     }
+    if (obj.kanbanColumnId !== undefined && typeof obj.kanbanColumnId !== 'string') {
+      return { ok: false, error: 'ToDo項目のカンバン列IDが不正です' };
+    }
+    if (
+      obj.kanbanOrder !== undefined &&
+      (typeof obj.kanbanOrder !== 'number' || !Number.isFinite(obj.kanbanOrder))
+    ) {
+      return { ok: false, error: 'ToDo項目のカンバン並び順が不正です' };
+    }
     const parsedCompletedBy = parseUserSnapshotBody(obj.completedBy);
     if (!parsedCompletedBy.ok) {
       return { ok: false, error: parsedCompletedBy.error };
@@ -156,6 +172,11 @@ function parseTodosBody(
       completed: obj.completed,
       memo: typeof obj.memo === 'string' ? obj.memo : '',
       completedBy: parsedCompletedBy.value,
+      kanbanColumnId:
+        typeof obj.kanbanColumnId === 'string' && obj.kanbanColumnId.trim()
+          ? obj.kanbanColumnId.trim()
+          : undefined,
+      kanbanOrder: typeof obj.kanbanOrder === 'number' ? obj.kanbanOrder : undefined,
     });
   }
 
@@ -230,7 +251,12 @@ function parseAreaSettingsBody(
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
           return { ok: false, error: 'ToDo項目の形式が不正です' };
         }
-        const todoObj = item as { id?: unknown; title?: unknown; memo?: unknown };
+        const todoObj = item as {
+          id?: unknown;
+          title?: unknown;
+          memo?: unknown;
+          kanbanColumnId?: unknown;
+        };
         const title = typeof todoObj.title === 'string' ? todoObj.title.trim() : '';
         if (!title) {
           return { ok: false, error: 'ToDo項目のタイトルは必須です' };
@@ -253,10 +279,17 @@ function parseAreaSettingsBody(
             error: 'ToDo項目のメモは1000文字以内で入力してください',
           };
         }
+        if (todoObj.kanbanColumnId !== undefined && typeof todoObj.kanbanColumnId !== 'string') {
+          return { ok: false, error: 'ToDo項目のカンバン列IDが不正です' };
+        }
         todos.push({
           id: typeof todoObj.id === 'string' ? todoObj.id : undefined,
           title,
           memo: typeof todoObj.memo === 'string' ? todoObj.memo : undefined,
+          kanbanColumnId:
+            typeof todoObj.kanbanColumnId === 'string' && todoObj.kanbanColumnId.trim()
+              ? todoObj.kanbanColumnId.trim()
+              : undefined,
         });
       }
     }
@@ -289,6 +322,55 @@ function parseTargetAreaCodesBody(
     }
   }
   return { ok: true, targetAreaCodes };
+}
+
+function parseKanbanColumnsBody(
+  raw: unknown
+): { ok: true; kanbanColumns?: KanbanColumnInput[] } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'カンバン列の形式が不正です' };
+  }
+  if (raw.length === 0 || raw.length > 20) {
+    return { ok: false, error: 'カンバン列は1〜20個の範囲で指定してください' };
+  }
+  const columns: KanbanColumnInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: 'カンバン列の形式が不正です' };
+    }
+    const obj = item as {
+      id?: unknown;
+      name?: unknown;
+      color?: unknown;
+      isDone?: unknown;
+    };
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name) {
+      return { ok: false, error: 'カンバン列の名前は必須です' };
+    }
+    if (name.length > 40) {
+      return { ok: false, error: 'カンバン列の名前は40文字以内で入力してください' };
+    }
+    if (obj.id !== undefined && (typeof obj.id !== 'string' || obj.id.length > 64)) {
+      return { ok: false, error: 'カンバン列のIDが不正です' };
+    }
+    if (obj.color !== undefined && !isValidHexColor(obj.color)) {
+      return { ok: false, error: 'カンバン列の配色の形式が不正です' };
+    }
+    if (obj.isDone !== undefined && typeof obj.isDone !== 'boolean') {
+      return { ok: false, error: 'カンバン列の完了フラグの形式が不正です' };
+    }
+    columns.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined,
+      name,
+      color: typeof obj.color === 'string' ? obj.color : undefined,
+      isDone: typeof obj.isDone === 'boolean' ? obj.isDone : undefined,
+    });
+  }
+  return { ok: true, kanbanColumns: columns };
 }
 
 async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCode: string) {
@@ -525,6 +607,7 @@ export function createApp(
       targetCount?: unknown;
       targetAreaCodes?: unknown;
       areaSettings?: unknown;
+      kanbanColumns?: unknown;
     };
     try {
       body = await c.req.json();
@@ -585,6 +668,11 @@ export function createApp(
       return c.json({ error: parsedTargetAreaCodes.error }, 400);
     }
 
+    const parsedKanbanColumns = parseKanbanColumnsBody(body.kanbanColumns);
+    if (!parsedKanbanColumns.ok) {
+      return c.json({ error: parsedKanbanColumns.error }, 400);
+    }
+
     const project = createProject(dataDir, {
       name,
       description,
@@ -593,6 +681,7 @@ export function createApp(
       targetCount,
       targetAreaCodes: parsedTargetAreaCodes.targetAreaCodes,
       areaSettings: parsedAreaSettings.areaSettings,
+      kanbanColumns: parsedKanbanColumns.kanbanColumns,
     });
     return c.json({ project }, 201);
   });
@@ -628,6 +717,7 @@ export function createApp(
       targetCount?: unknown;
       targetAreaCodes?: unknown;
       areaSettings?: unknown;
+      kanbanColumns?: unknown;
     };
     try {
       body = await c.req.json();
@@ -691,6 +781,11 @@ export function createApp(
       return c.json({ error: parsedTargetAreaCodes.error }, 400);
     }
 
+    const parsedKanbanColumns = parseKanbanColumnsBody(body.kanbanColumns);
+    if (!parsedKanbanColumns.ok) {
+      return c.json({ error: parsedKanbanColumns.error }, 400);
+    }
+
     const updated = updateProject(dataDir, id, {
       name,
       description,
@@ -698,11 +793,69 @@ export function createApp(
       targetCount,
       targetAreaCodes: parsedTargetAreaCodes.targetAreaCodes,
       areaSettings: parsedAreaSettings.areaSettings,
+      kanbanColumns: parsedKanbanColumns.kanbanColumns,
     });
     if (!updated) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
     return c.json({ project: updated });
+  });
+
+  app.patch('/api/projects/:id/kanban/move', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+
+    let body: {
+      todoId?: unknown;
+      targetColumnId?: unknown;
+      targetIndex?: unknown;
+      actor?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const todoId = typeof body.todoId === 'string' ? body.todoId.trim() : '';
+    if (!todoId) {
+      return c.json({ error: 'todoId は必須です' }, 400);
+    }
+    const targetColumnId =
+      typeof body.targetColumnId === 'string' ? body.targetColumnId.trim() : '';
+    if (!targetColumnId) {
+      return c.json({ error: 'targetColumnId は必須です' }, 400);
+    }
+    if (
+      typeof body.targetIndex !== 'number' ||
+      !Number.isInteger(body.targetIndex) ||
+      body.targetIndex < 0
+    ) {
+      return c.json({ error: 'targetIndex は0以上の整数で指定してください' }, 400);
+    }
+    const parsedActor = parseUserSnapshotBody(body.actor);
+    if (!parsedActor.ok) {
+      return c.json({ error: parsedActor.error }, 400);
+    }
+
+    const result = moveKanbanTodo(dataDir, id, {
+      todoId,
+      targetColumnId,
+      targetIndex: body.targetIndex,
+      actor: parsedActor.value,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    if (result.status === 'todo_not_found') {
+      return c.json({ error: '対象のToDoが見つかりません' }, 404);
+    }
+    if (result.status === 'invalid_column') {
+      return c.json({ error: '指定されたカンバン列が見つかりません' }, 400);
+    }
+    return c.json({ project: result.project });
   });
 
   app.put('/api/projects/:id/areas/:code', async (c) => {
@@ -1040,6 +1193,42 @@ export function createApp(
       targetOnly,
       overdueOnly,
     });
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  app.put('/api/agent/projects/:id/kanban/columns', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    let body: { columns?: KanbanColumnInput[] };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = agentUpdateKanbanColumns(dataDir, id, body.columns ?? []);
+    if (!result.ok) {
+      return c.json({ error: result.error }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  app.post('/api/agent/projects/:id/kanban/move', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    let body: AgentMoveKanbanTodoInput;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const result = agentMoveKanbanTodo(dataDir, id, body);
     if (!result.ok) {
       return c.json({ error: result.error }, result.status);
     }

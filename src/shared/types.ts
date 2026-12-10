@@ -35,12 +35,29 @@ export interface UpdateUserInput {
   color?: string;
 }
 
+export interface KanbanColumn {
+  id: string;
+  name: string;
+  color: string;
+  isDone: boolean;
+  sortOrder: number;
+}
+
+export interface KanbanColumnInput {
+  id?: string;
+  name: string;
+  color?: string;
+  isDone?: boolean;
+}
+
 export interface TodoItem {
   id: string;
   title: string;
   completed: boolean;
   memo: string;
   completedBy?: UserSnapshot | null;
+  kanbanColumnId: string;
+  kanbanOrder: number;
 }
 
 export interface AreaRecord {
@@ -134,12 +151,14 @@ export interface UpdateGisLayerInput {
 export interface ProjectDetail extends ProjectSummary {
   records: Record<string, AreaRecord>;
   gisLayers: GisLayer[];
+  kanbanColumns: KanbanColumn[];
 }
 
 export interface AreaTodoSettingInput {
   id?: string;
   title: string;
   memo?: string;
+  kanbanColumnId?: string;
 }
 
 export interface AreaSettingInput {
@@ -157,6 +176,7 @@ export interface CreateProjectInput {
   targetCount?: number;
   targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
+  kanbanColumns?: KanbanColumnInput[];
 }
 
 export interface UpdateProjectInput {
@@ -166,6 +186,7 @@ export interface UpdateProjectInput {
   targetCount?: number;
   targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
+  kanbanColumns?: KanbanColumnInput[];
 }
 
 export interface UpsertAreaTodoInput {
@@ -174,6 +195,15 @@ export interface UpsertAreaTodoInput {
   completed: boolean;
   memo?: string;
   completedBy?: UserSnapshot | null;
+  kanbanColumnId?: string;
+  kanbanOrder?: number;
+}
+
+export interface MoveKanbanTodoInput {
+  todoId: string;
+  targetColumnId: string;
+  targetIndex: number;
+  actor?: UserSnapshot | null;
 }
 
 export interface UpsertAreaRecordInput {

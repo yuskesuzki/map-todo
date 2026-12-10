@@ -18,9 +18,11 @@ import {
   getLocalDateTimeInputValue,
   toDateTimeInputValue,
 } from '../shared/datetime.ts';
+import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../shared/kanban.ts';
 import type {
   AreaInfo,
   AreaRecord,
+  KanbanColumn,
   MapType,
   MasterUser,
   TodoItem,
@@ -34,6 +36,7 @@ interface AreaDialogProps {
   mapType: MapType;
   area: AreaInfo | null;
   record?: AreaRecord;
+  kanbanColumns?: KanbanColumn[];
   accentColor: string;
   users: MasterUser[];
   selectedUserId: string | null;
@@ -51,6 +54,7 @@ export function AreaDialog({
   mapType,
   area,
   record,
+  kanbanColumns,
   accentColor,
   users,
   selectedUserId,
@@ -159,6 +163,9 @@ export function AreaDialog({
         record.todos.some((t) => t.completed || t.memo.trim()))
   );
 
+  const effectiveColumns =
+    kanbanColumns && kanbanColumns.length > 0 ? kanbanColumns : DEFAULT_KANBAN_COLUMNS;
+
   const handleToggleTodo = (todoId: string) => {
     setTodos((prev) =>
       prev.map((todo) => {
@@ -166,10 +173,37 @@ export function AreaDialog({
           return todo;
         }
         const nextCompleted = !todo.completed;
+        const nextColumnId = resolveKanbanColumnId(
+          effectiveColumns,
+          nextCompleted,
+          todo.kanbanColumnId
+        );
         return {
           ...todo,
           completed: nextCompleted,
+          kanbanColumnId: nextColumnId,
           completedBy: nextCompleted ? activeUserSnapshot : null,
+        };
+      })
+    );
+  };
+
+  const handleChangeTodoColumn = (todoId: string, nextColId: string) => {
+    const col = effectiveColumns.find((c) => c.id === nextColId);
+    if (!col) return;
+    setTodos((prev) =>
+      prev.map((todo) => {
+        if (todo.id !== todoId) {
+          return todo;
+        }
+        const nextCompleted = col.isDone;
+        return {
+          ...todo,
+          kanbanColumnId: col.id,
+          completed: nextCompleted,
+          completedBy: nextCompleted
+            ? todo.completedBy ?? activeUserSnapshot
+            : null,
         };
       })
     );
@@ -207,6 +241,8 @@ export function AreaDialog({
         completed: t.completed,
         memo: t.memo,
         completedBy: t.completed ? t.completedBy ?? null : null,
+        kanbanColumnId: t.kanbanColumnId,
+        kanbanOrder: t.kanbanOrder,
       })),
     });
   };
@@ -445,6 +481,20 @@ export function AreaDialog({
                                   {todo.title}
                                 </span>
                               </label>
+                              <select
+                                value={todo.kanbanColumnId}
+                                onChange={(e) =>
+                                  handleChangeTodoColumn(todo.id, e.target.value)
+                                }
+                                aria-label={`${todo.title}のカンバン状態`}
+                                className="max-w-[110px] shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 focus:border-slate-400 focus:bg-white focus:outline-none"
+                              >
+                                {effectiveColumns.map((col) => (
+                                  <option key={col.id} value={col.id}>
+                                    {col.name}
+                                  </option>
+                                ))}
+                              </select>
                               {todo.completed && todo.completedBy && (
                                 <UserBadge
                                   user={todo.completedBy}

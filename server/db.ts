@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getAreaByCode, getTotalCountForMapType } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
 import { isValidDateString } from '../src/shared/datetime.ts';
+import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../src/shared/kanban.ts';
 import type {
   AreaRecord,
   AreaSettingInput,
@@ -12,7 +13,10 @@ import type {
   CreateProjectInput,
   GisFeature,
   GisLayer,
+  KanbanColumn,
+  KanbanColumnInput,
   MapType,
+  MoveKanbanTodoInput,
   ProjectDetail,
   ProjectSummary,
   TodoItem,
@@ -58,10 +62,20 @@ interface AreaTodoRow {
   completed: number;
   memo: string;
   sort_order: number;
+  kanban_column_id: string | null;
+  kanban_order: number;
   completed_by_id: string | null;
   completed_by_name: string | null;
   completed_by_icon: string | null;
   completed_by_color: string | null;
+}
+
+interface KanbanColumnRow {
+  id: string;
+  name: string;
+  color: string;
+  is_done: number;
+  sort_order: number;
 }
 
 export type AreaMutationResult =
@@ -146,6 +160,13 @@ function ensureSchema(db: DatabaseSync): void {
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS kanban_columns (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT '#64748b',
+      is_done INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
   `);
 
   const metaCols = db.prepare('PRAGMA table_info(project_meta)').all() as Array<{
@@ -177,6 +198,43 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!todoColNames.has('completed_by_color')) {
     db.exec('ALTER TABLE area_todos ADD COLUMN completed_by_color TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('kanban_column_id')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN kanban_column_id TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('kanban_order')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN kanban_order INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  const colCountRow = db
+    .prepare('SELECT COUNT(*) AS count FROM kanban_columns')
+    .get() as { count: number };
+  if (Number(colCountRow?.count ?? 0) === 0) {
+    const insertCol = db.prepare(
+      'INSERT INTO kanban_columns (id, name, color, is_done, sort_order) VALUES (?, ?, ?, ?, ?)'
+    );
+    for (const col of DEFAULT_KANBAN_COLUMNS) {
+      insertCol.run(col.id, col.name, col.color, col.isDone ? 1 : 0, col.sortOrder);
+    }
+  }
+
+  const nullColTodos = db
+    .prepare(
+      'SELECT id, completed FROM area_todos WHERE kanban_column_id IS NULL ORDER BY area_code ASC, sort_order ASC'
+    )
+    .all() as Array<{ id: string; completed: number }>;
+  if (nullColTodos.length > 0) {
+    const cols = readKanbanColumnsFromDb(db);
+    const updateTodoCol = db.prepare(
+      'UPDATE area_todos SET kanban_column_id = ?, kanban_order = ? WHERE id = ?'
+    );
+    const orderCounters = new Map<string, number>();
+    for (const todo of nullColTodos) {
+      const colId = resolveKanbanColumnId(cols, Boolean(todo.completed));
+      const order = orderCounters.get(colId) ?? 0;
+      orderCounters.set(colId, order + 1);
+      updateTodoCol.run(colId, order, todo.id);
+    }
   }
 
   const recordCols = db.prepare('PRAGMA table_info(area_records)').all() as Array<{
@@ -348,11 +406,117 @@ function buildUserSnapshot(
   };
 }
 
+function readKanbanColumnsFromDb(db: DatabaseSync): KanbanColumn[] {
+  const rows = db
+    .prepare(
+      'SELECT id, name, color, is_done, sort_order FROM kanban_columns ORDER BY sort_order ASC'
+    )
+    .all() as unknown as KanbanColumnRow[];
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    color: isValidHexColor(row.color) ? row.color : '#64748b',
+    isDone: Boolean(row.is_done),
+    sortOrder: Number(row.sort_order),
+  }));
+}
+
+function getNextKanbanOrdersByColumn(db: DatabaseSync): Map<string, number> {
+  const rows = db
+    .prepare(
+      'SELECT kanban_column_id, COALESCE(MAX(kanban_order), -1) AS max_order FROM area_todos GROUP BY kanban_column_id'
+    )
+    .all() as Array<{ kanban_column_id: string | null; max_order: number }>;
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    if (row.kanban_column_id) {
+      map.set(row.kanban_column_id, Number(row.max_order) + 1);
+    }
+  }
+  return map;
+}
+
+function applyKanbanColumns(db: DatabaseSync, columns: KanbanColumnInput[]): void {
+  if (columns.length === 0) {
+    return;
+  }
+
+  const usedIds = new Set<string>();
+  const normalized: KanbanColumn[] = columns.map((col, index) => {
+    let id = col.id && col.id.trim() ? col.id.trim() : crypto.randomUUID();
+    while (usedIds.has(id)) {
+      id = crypto.randomUUID();
+    }
+    usedIds.add(id);
+    return {
+      id,
+      name: col.name.trim(),
+      color: isValidHexColor(col.color) ? col.color : '#64748b',
+      isDone: Boolean(col.isDone),
+      sortOrder: index,
+    };
+  });
+
+  db.prepare('DELETE FROM kanban_columns').run();
+  const insertCol = db.prepare(
+    'INSERT INTO kanban_columns (id, name, color, is_done, sort_order) VALUES (?, ?, ?, ?, ?)'
+  );
+  for (const col of normalized) {
+    insertCol.run(col.id, col.name, col.color, col.isDone ? 1 : 0, col.sortOrder);
+  }
+
+  const colMap = new Map(normalized.map((c) => [c.id, c]));
+  const todos = db
+    .prepare(
+      'SELECT id, completed, kanban_column_id, kanban_order FROM area_todos ORDER BY kanban_order ASC, area_code ASC, sort_order ASC'
+    )
+    .all() as Array<{
+    id: string;
+    completed: number;
+    kanban_column_id: string | null;
+    kanban_order: number;
+  }>;
+
+  const updateTodo = db.prepare(
+    `UPDATE area_todos
+     SET kanban_column_id = ?, kanban_order = ?, completed = ?,
+         completed_by_id = CASE WHEN ? = 0 THEN NULL ELSE completed_by_id END,
+         completed_by_name = CASE WHEN ? = 0 THEN NULL ELSE completed_by_name END,
+         completed_by_icon = CASE WHEN ? = 0 THEN NULL ELSE completed_by_icon END,
+         completed_by_color = CASE WHEN ? = 0 THEN NULL ELSE completed_by_color END
+     WHERE id = ?`
+  );
+
+  const orderByCol = new Map<string, number>();
+  for (const todo of todos) {
+    const existingCol = todo.kanban_column_id ? colMap.get(todo.kanban_column_id) : undefined;
+    const nextColId = existingCol
+      ? existingCol.id
+      : resolveKanbanColumnId(normalized, Boolean(todo.completed));
+    const nextCol = colMap.get(nextColId) ?? normalized[0];
+    const nextCompleted = nextCol.isDone ? 1 : 0;
+    const order = orderByCol.get(nextCol.id) ?? 0;
+    orderByCol.set(nextCol.id, order + 1);
+    updateTodo.run(
+      nextCol.id,
+      order,
+      nextCompleted,
+      nextCompleted,
+      nextCompleted,
+      nextCompleted,
+      nextCompleted,
+      todo.id
+    );
+  }
+}
+
 function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
   const summary = readProjectSummaryFromDb(db);
   if (!summary) {
     return null;
   }
+
+  const kanbanColumns = readKanbanColumnsFromDb(db);
 
   const recordRows = db
     .prepare(
@@ -364,12 +528,13 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
 
   const todoRows = db
     .prepare(
-      `SELECT id, area_code, title, completed, memo, sort_order,
+      `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
               completed_by_id, completed_by_name, completed_by_icon, completed_by_color
        FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
 
+  const colIdSet = new Set(kanbanColumns.map((c) => c.id));
   const todosByArea = new Map<string, TodoItem[]>();
   for (const todo of todoRows) {
     let list = todosByArea.get(todo.area_code);
@@ -377,10 +542,15 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       list = [];
       todosByArea.set(todo.area_code, list);
     }
+    const completed = Boolean(todo.completed);
+    const kanbanColumnId =
+      todo.kanban_column_id && colIdSet.has(todo.kanban_column_id)
+        ? todo.kanban_column_id
+        : resolveKanbanColumnId(kanbanColumns, completed);
     list.push({
       id: todo.id,
       title: todo.title,
-      completed: Boolean(todo.completed),
+      completed,
       memo: todo.memo ?? '',
       completedBy: buildUserSnapshot(
         todo.completed_by_id,
@@ -388,6 +558,8 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
         todo.completed_by_icon,
         todo.completed_by_color
       ),
+      kanbanColumnId,
+      kanbanOrder: Number(todo.kanban_order ?? 0),
     });
   }
 
@@ -470,6 +642,7 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
     ...summary,
     records,
     gisLayers,
+    kanbanColumns,
   };
 }
 
@@ -478,13 +651,17 @@ function applyAreaSettings(
   mapType: MapType,
   areaSettings: Record<string, AreaSettingInput>
 ): void {
+  const kanbanColumns = readKanbanColumnsFromDb(db);
+  const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
+  const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
+
   const selectRecord = db.prepare(
     `SELECT area_code, area_name, manual_completed, is_target, target_date, color, updated_at, memo,
             updated_by_id, updated_by_name, updated_by_icon, updated_by_color
      FROM area_records WHERE area_code = ?`
   );
   const selectTodos = db.prepare(
-    `SELECT id, area_code, title, completed, memo, sort_order,
+    `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
             completed_by_id, completed_by_name, completed_by_icon, completed_by_color
      FROM area_todos WHERE area_code = ? ORDER BY sort_order ASC`
   );
@@ -507,9 +684,9 @@ function applyAreaSettings(
   const deleteAreaTodosStmt = db.prepare('DELETE FROM area_todos WHERE area_code = ?');
   const insertTodoStmt = db.prepare(
     `INSERT INTO area_todos (
-       id, area_code, title, completed, memo, sort_order,
+       id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
        completed_by_id, completed_by_name, completed_by_icon, completed_by_color
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   for (const [areaCode, setting] of Object.entries(areaSettings)) {
@@ -547,6 +724,8 @@ function applyAreaSettings(
       title: string;
       completed: number;
       memo: string;
+      kanbanColumnId: string;
+      kanbanOrder: number;
       completedById: string | null;
       completedByName: string | null;
       completedByIcon: string | null;
@@ -580,7 +759,28 @@ function applyAreaSettings(
         }
         assignedIds.add(todoId);
 
-        const completed = matched ? matched.completed : 0;
+        let completed = matched ? matched.completed : 0;
+        let kanbanColumnId: string;
+        if (item.kanbanColumnId && kanbanColMap.has(item.kanbanColumnId)) {
+          kanbanColumnId = item.kanbanColumnId;
+          completed = kanbanColMap.get(kanbanColumnId)!.isDone ? 1 : 0;
+        } else {
+          kanbanColumnId = resolveKanbanColumnId(
+            kanbanColumns,
+            Boolean(completed),
+            matched?.kanban_column_id
+          );
+        }
+
+        let kanbanOrder: number;
+        if (matched && matched.kanban_column_id === kanbanColumnId) {
+          kanbanOrder = Number(matched.kanban_order ?? 0);
+        } else {
+          const nextOrder = nextOrdersByCol.get(kanbanColumnId) ?? 0;
+          kanbanOrder = nextOrder;
+          nextOrdersByCol.set(kanbanColumnId, nextOrder + 1);
+        }
+
         const memo =
           item.memo !== undefined ? item.memo : matched ? matched.memo ?? '' : '';
 
@@ -589,10 +789,12 @@ function applyAreaSettings(
           title: trimmedTitle,
           completed,
           memo,
-          completedById: matched ? matched.completed_by_id ?? null : null,
-          completedByName: matched ? matched.completed_by_name ?? null : null,
-          completedByIcon: matched ? matched.completed_by_icon ?? null : null,
-          completedByColor: matched ? matched.completed_by_color ?? null : null,
+          kanbanColumnId,
+          kanbanOrder,
+          completedById: completed && matched ? matched.completed_by_id ?? null : null,
+          completedByName: completed && matched ? matched.completed_by_name ?? null : null,
+          completedByIcon: completed && matched ? matched.completed_by_icon ?? null : null,
+          completedByColor: completed && matched ? matched.completed_by_color ?? null : null,
         };
       });
     } else {
@@ -601,6 +803,12 @@ function applyAreaSettings(
         title: t.title,
         completed: t.completed,
         memo: t.memo ?? '',
+        kanbanColumnId: resolveKanbanColumnId(
+          kanbanColumns,
+          Boolean(t.completed),
+          t.kanban_column_id
+        ),
+        kanbanOrder: Number(t.kanban_order ?? 0),
         completedById: t.completed_by_id ?? null,
         completedByName: t.completed_by_name ?? null,
         completedByIcon: t.completed_by_icon ?? null,
@@ -654,6 +862,8 @@ function applyAreaSettings(
           todo.completed,
           todo.memo,
           index,
+          todo.kanbanColumnId,
+          todo.kanbanOrder,
           todo.completedById,
           todo.completedByName,
           todo.completedByIcon,
@@ -752,6 +962,9 @@ export function createProject(dataDir: string, input: CreateProjectInput): Proje
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(id, name, description, color, mapType, targetCount, now, now);
 
+      if (input.kanbanColumns && input.kanbanColumns.length > 0) {
+        applyKanbanColumns(db, input.kanbanColumns);
+      }
       if (input.areaSettings) {
         applyAreaSettings(db, mapType, input.areaSettings);
       }
@@ -812,6 +1025,9 @@ export function updateProject(
            WHERE id = ?`
         ).run(nextName, nextDescription, nextColor, nextTargetCount, now, current.id);
 
+        if (input.kanbanColumns !== undefined) {
+          applyKanbanColumns(db, input.kanbanColumns);
+        }
         if (input.areaSettings !== undefined) {
           applyAreaSettings(db, current.mapType, input.areaSettings);
         }
@@ -1015,17 +1231,58 @@ export function upsertAreaRecord(
         );
 
         if (hasTodosInput) {
+          const kanbanColumns = readKanbanColumnsFromDb(db);
+          const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
+          const existingTodoRows = db
+            .prepare(
+              'SELECT id, kanban_column_id, kanban_order FROM area_todos WHERE area_code = ?'
+            )
+            .all(area.code) as Array<{
+            id: string;
+            kanban_column_id: string | null;
+            kanban_order: number;
+          }>;
+          const existingTodoMap = new Map(existingTodoRows.map((r) => [r.id, r]));
+          const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
+
           db.prepare('DELETE FROM area_todos WHERE area_code = ?').run(area.code);
           const insertTodo = db.prepare(
             `INSERT INTO area_todos (
-               id, area_code, title, completed, memo, sort_order,
+               id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
                completed_by_id, completed_by_name, completed_by_icon, completed_by_color
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
-            const completedBy = todo.completed
+            const existing = existingTodoMap.get(todoId);
+
+            let kanbanColumnId: string;
+            let completed: boolean;
+            if (todo.kanbanColumnId && kanbanColMap.has(todo.kanbanColumnId)) {
+              kanbanColumnId = todo.kanbanColumnId;
+              completed = kanbanColMap.get(kanbanColumnId)!.isDone;
+            } else {
+              completed = Boolean(todo.completed);
+              kanbanColumnId = resolveKanbanColumnId(
+                kanbanColumns,
+                completed,
+                existing?.kanban_column_id
+              );
+            }
+
+            let kanbanOrder: number;
+            if (typeof todo.kanbanOrder === 'number' && Number.isFinite(todo.kanbanOrder)) {
+              kanbanOrder = Math.max(0, Math.trunc(todo.kanbanOrder));
+            } else if (existing && existing.kanban_column_id === kanbanColumnId) {
+              kanbanOrder = Number(existing.kanban_order ?? 0);
+            } else {
+              const nextOrder = nextOrdersByCol.get(kanbanColumnId) ?? 0;
+              kanbanOrder = nextOrder;
+              nextOrdersByCol.set(kanbanColumnId, nextOrder + 1);
+            }
+
+            const completedBy = completed
               ? buildUserSnapshot(
                   todo.completedBy?.id,
                   todo.completedBy?.name,
@@ -1037,9 +1294,11 @@ export function upsertAreaRecord(
               todoId,
               area.code,
               todo.title.trim(),
-              todo.completed ? 1 : 0,
+              completed ? 1 : 0,
               todo.memo ?? '',
               index,
+              kanbanColumnId,
+              kanbanOrder,
               completedBy?.id ?? null,
               completedBy?.name ?? null,
               completedBy?.icon ?? null,
@@ -1120,12 +1379,14 @@ export function deleteAreaRecord(
                  updated_by_id = NULL, updated_by_name = NULL, updated_by_icon = NULL, updated_by_color = NULL
              WHERE area_code = ?`
           ).run(area.code);
+          const kanbanColumns = readKanbanColumnsFromDb(db);
+          const resetColId = resolveKanbanColumnId(kanbanColumns, false);
           db.prepare(
             `UPDATE area_todos
-             SET completed = 0, memo = '',
+             SET completed = 0, memo = '', kanban_column_id = ?,
                  completed_by_id = NULL, completed_by_name = NULL, completed_by_icon = NULL, completed_by_color = NULL
              WHERE area_code = ?`
-          ).run(area.code);
+          ).run(resetColId, area.code);
         } else {
           db.prepare('DELETE FROM area_records WHERE area_code = ?').run(area.code);
         }
@@ -1397,6 +1658,158 @@ export function deleteGisLayer(
           db.exec('ROLLBACK');
           return { status: 'not_found' };
         }
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      const detail = readProjectDetailFromDb(db);
+      return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+    },
+    { requireExistingMeta: true }
+  );
+}
+
+export type KanbanMoveResult =
+  | { status: 'ok'; project: ProjectDetail }
+  | { status: 'not_found' }
+  | { status: 'todo_not_found' }
+  | { status: 'invalid_column' };
+
+export function moveKanbanTodo(
+  dataDir: string,
+  projectId: string,
+  input: MoveKanbanTodoInput
+): KanbanMoveResult {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  return withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) {
+        return { status: 'not_found' };
+      }
+
+      const columns = readKanbanColumnsFromDb(db);
+      const targetCol = columns.find((c) => c.id === input.targetColumnId);
+      if (!targetCol) {
+        return { status: 'invalid_column' };
+      }
+
+      const todoRow = db
+        .prepare(
+          `SELECT id, kanban_column_id, completed,
+                  completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+           FROM area_todos WHERE id = ?`
+        )
+        .get(input.todoId) as
+        | {
+            id: string;
+            kanban_column_id: string | null;
+            completed: number;
+            completed_by_id: string | null;
+            completed_by_name: string | null;
+            completed_by_icon: string | null;
+            completed_by_color: string | null;
+          }
+        | undefined;
+
+      if (!todoRow) {
+        return { status: 'todo_not_found' };
+      }
+
+      const sourceColId =
+        todoRow.kanban_column_id ??
+        resolveKanbanColumnId(columns, Boolean(todoRow.completed));
+
+      const targetListRows = db
+        .prepare(
+          `SELECT id FROM area_todos
+           WHERE kanban_column_id = ? AND id != ?
+           ORDER BY kanban_order ASC, area_code ASC, sort_order ASC`
+        )
+        .all(targetCol.id, input.todoId) as Array<{ id: string }>;
+
+      const targetIds = targetListRows.map((r) => r.id);
+      const clampedIndex = Math.max(
+        0,
+        Math.min(
+          Number.isFinite(input.targetIndex) ? Math.trunc(input.targetIndex) : targetIds.length,
+          targetIds.length
+        )
+      );
+      targetIds.splice(clampedIndex, 0, input.todoId);
+
+      const nextCompleted = targetCol.isDone ? 1 : 0;
+      let completedBy: UserSnapshot | null = null;
+      if (nextCompleted === 1) {
+        if (input.actor !== undefined) {
+          completedBy = input.actor
+            ? buildUserSnapshot(
+                input.actor.id,
+                input.actor.name,
+                input.actor.icon,
+                input.actor.color
+              )
+            : null;
+        } else {
+          completedBy = buildUserSnapshot(
+            todoRow.completed_by_id,
+            todoRow.completed_by_name,
+            todoRow.completed_by_icon,
+            todoRow.completed_by_color
+          );
+        }
+      }
+
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `UPDATE area_todos
+           SET kanban_column_id = ?, completed = ?,
+               completed_by_id = ?, completed_by_name = ?, completed_by_icon = ?, completed_by_color = ?
+           WHERE id = ?`
+        ).run(
+          targetCol.id,
+          nextCompleted,
+          completedBy?.id ?? null,
+          completedBy?.name ?? null,
+          completedBy?.icon ?? null,
+          completedBy?.color ?? null,
+          input.todoId
+        );
+
+        const updateOrder = db.prepare('UPDATE area_todos SET kanban_order = ? WHERE id = ?');
+        targetIds.forEach((id, idx) => {
+          updateOrder.run(idx, id);
+        });
+
+        if (sourceColId !== targetCol.id) {
+          const sourceListRows = db
+            .prepare(
+              `SELECT id FROM area_todos
+               WHERE kanban_column_id = ?
+               ORDER BY kanban_order ASC, area_code ASC, sort_order ASC`
+            )
+            .all(sourceColId) as Array<{ id: string }>;
+          sourceListRows.forEach((row, idx) => {
+            updateOrder.run(idx, row.id);
+          });
+        }
+
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
       } catch (err) {

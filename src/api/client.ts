@@ -3,6 +3,7 @@ import type {
   CreateProjectInput,
   CreateUserInput,
   MasterUser,
+  MoveKanbanTodoInput,
   ProjectDetail,
   ProjectSummary,
   UpdateGisLayerInput,
@@ -171,6 +172,20 @@ export async function deleteGisLayer(
     `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}`,
     {
       method: 'DELETE',
+    }
+  );
+  return data.project;
+}
+
+export async function moveKanbanTodo(
+  projectId: string,
+  input: MoveKanbanTodoInput
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/kanban/move`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
     }
   );
   return data.project;

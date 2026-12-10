@@ -1,0 +1,707 @@
+import { useMemo, useState, type DragEvent, type FormEvent } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Columns3,
+  GripVertical,
+  MapPin,
+  MessageSquare,
+  Plus,
+  Search,
+  Target,
+  X,
+} from 'lucide-react';
+import { moveKanbanTodo, saveAreaRecord } from '../api/client.ts';
+import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
+import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
+import { resolveKanbanColumnId } from '../shared/kanban.ts';
+import type {
+  ProjectDetail,
+  TodoItem,
+  UserSnapshot,
+} from '../shared/types.ts';
+import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { UserBadge } from './UserBadge.tsx';
+
+interface KanbanBoardProps {
+  project: ProjectDetail;
+  activeUserSnapshot: UserSnapshot | null;
+  onProjectUpdated: (updated: ProjectDetail) => void;
+  onOpenArea: (areaCode: string) => void;
+  onOpenColumnsDialog: () => void;
+}
+
+interface KanbanCardItem {
+  todo: TodoItem;
+  areaCode: string;
+  areaName: string;
+  areaColor: string | null;
+  isTarget: boolean;
+  targetDate: string | null;
+}
+
+export function KanbanBoard({
+  project,
+  activeUserSnapshot,
+  onProjectUpdated,
+  onOpenArea,
+  onOpenColumnsDialog,
+}: KanbanBoardProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [areaFilter, setAreaFilter] = useState<string>('all');
+  const [targetOnly, setTargetOnly] = useState(false);
+
+  const [draggedTodoId, setDraggedTodoId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    columnId: string;
+    displayIndex: number;
+  } | null>(null);
+  const [moving, setMoving] = useState(false);
+  const [boardError, setBoardError] = useState<string | null>(null);
+
+  const [addingColumnId, setAddingColumnId] = useState<string | null>(null);
+  const [newTodoAreaCode, setNewTodoAreaCode] = useState<string>('');
+  const [newTodoTitle, setNewTodoTitle] = useState('');
+  const [newTodoMemo, setNewTodoMemo] = useState('');
+  const [addingSubmitting, setAddingSubmitting] = useState(false);
+
+  const allAreas = useMemo(
+    () => getAreasForMapType(project.mapType),
+    [project.mapType]
+  );
+  const areaUnitLabel = getAreaUnitLabel(project.mapType);
+
+  const areasWithTodos = useMemo(() => {
+    return allAreas.filter((area) => {
+      const rec = project.records[area.code];
+      return rec && rec.todos.length > 0;
+    });
+  }, [allAreas, project.records]);
+
+  const columns = project.kanbanColumns;
+  const colIdSet = useMemo(() => new Set(columns.map((c) => c.id)), [columns]);
+
+  // 列ごとの全カード（ソート済み・フィルタ前）
+  const allCardsByColumn = useMemo(() => {
+    const map = new Map<string, KanbanCardItem[]>();
+    for (const col of columns) {
+      map.set(col.id, []);
+    }
+
+    for (const record of Object.values(project.records)) {
+      for (const todo of record.todos) {
+        const colId = colIdSet.has(todo.kanbanColumnId)
+          ? todo.kanbanColumnId
+          : resolveKanbanColumnId(columns, todo.completed);
+        const list = map.get(colId);
+        if (list) {
+          list.push({
+            todo,
+            areaCode: record.areaCode,
+            areaName: record.areaName,
+            areaColor: record.color,
+            isTarget: record.isTarget,
+            targetDate: record.targetDate,
+          });
+        }
+      }
+    }
+
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        if (a.todo.kanbanOrder !== b.todo.kanbanOrder) {
+          return a.todo.kanbanOrder - b.todo.kanbanOrder;
+        }
+        return a.areaCode.localeCompare(b.areaCode);
+      });
+    }
+
+    return map;
+  }, [columns, colIdSet, project.records]);
+
+  const isFiltered =
+    searchQuery.trim() !== '' || areaFilter !== 'all' || targetOnly;
+
+  const filteredCardsByColumn = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    const map = new Map<string, KanbanCardItem[]>();
+
+    for (const [colId, list] of allCardsByColumn.entries()) {
+      const filtered = list.filter((item) => {
+        if (areaFilter !== 'all' && item.areaCode !== areaFilter) {
+          return false;
+        }
+        if (targetOnly && !item.isTarget) {
+          return false;
+        }
+        if (query) {
+          const hay =
+            `${item.todo.title} ${item.todo.memo} ${item.areaName}`.toLowerCase();
+          if (!hay.includes(query)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      map.set(colId, filtered);
+    }
+    return map;
+  }, [allCardsByColumn, areaFilter, targetOnly, searchQuery]);
+
+  const totalTodoCount = useMemo(() => {
+    let total = 0;
+    for (const list of allCardsByColumn.values()) {
+      total += list.length;
+    }
+    return total;
+  }, [allCardsByColumn]);
+
+  const performMove = async (
+    todoId: string,
+    targetColumnId: string,
+    rawTargetIndex: number
+  ) => {
+    if (moving) return;
+    setBoardError(null);
+    setMoving(true);
+    try {
+      const updated = await moveKanbanTodo(project.id, {
+        todoId,
+        targetColumnId,
+        targetIndex: rawTargetIndex,
+        actor: activeUserSnapshot,
+      });
+      onProjectUpdated(updated);
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'ToDoの移動に失敗しました'
+      );
+    } finally {
+      setMoving(false);
+    }
+  };
+
+  const resolveActualTargetIndex = (
+    todoId: string,
+    targetColumnId: string,
+    displayIndex: number
+  ): number => {
+    const allList = (allCardsByColumn.get(targetColumnId) ?? []).filter(
+      (c) => c.todo.id !== todoId
+    );
+    if (!isFiltered) {
+      return Math.max(0, Math.min(displayIndex, allList.length));
+    }
+    const visibleList = (filteredCardsByColumn.get(targetColumnId) ?? []).filter(
+      (c) => c.todo.id !== todoId
+    );
+    if (displayIndex >= visibleList.length) {
+      return allList.length;
+    }
+    const anchorTodoId = visibleList[Math.max(0, displayIndex)].todo.id;
+    const actualIdx = allList.findIndex((c) => c.todo.id === anchorTodoId);
+    return actualIdx >= 0 ? actualIdx : allList.length;
+  };
+
+  const handleDragStart = (e: DragEvent<HTMLDivElement>, todoId: string) => {
+    setDraggedTodoId(todoId);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', todoId);
+  };
+
+  const handleDragEnd = () => {
+    setDraggedTodoId(null);
+    setDropTarget(null);
+  };
+
+  const handleCardDragOver = (
+    e: DragEvent<HTMLDivElement>,
+    columnId: string,
+    cardIndex: number
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = e.currentTarget.getBoundingClientRect();
+    const isAfter = e.clientY > rect.top + rect.height / 2;
+    const displayIndex = isAfter ? cardIndex + 1 : cardIndex;
+    setDropTarget((prev) =>
+      prev?.columnId === columnId && prev.displayIndex === displayIndex
+        ? prev
+        : { columnId, displayIndex }
+    );
+  };
+
+  const handleColumnDragOver = (
+    e: DragEvent<HTMLDivElement>,
+    columnId: string,
+    visibleCount: number
+  ) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    setDropTarget((prev) =>
+      prev?.columnId === columnId && prev.displayIndex === visibleCount
+        ? prev
+        : { columnId, displayIndex: visibleCount }
+    );
+  };
+
+  const handleDropOnColumn = async (
+    e: DragEvent<HTMLDivElement>,
+    columnId: string,
+    visibleCount: number
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const todoId = draggedTodoId || e.dataTransfer.getData('text/plain');
+    const displayIndex =
+      dropTarget && dropTarget.columnId === columnId
+        ? dropTarget.displayIndex
+        : visibleCount;
+
+    setDraggedTodoId(null);
+    setDropTarget(null);
+
+    if (!todoId) return;
+
+    const actualIndex = resolveActualTargetIndex(todoId, columnId, displayIndex);
+    await performMove(todoId, columnId, actualIndex);
+  };
+
+  const openAddForm = (columnId: string) => {
+    setAddingColumnId(columnId);
+    setNewTodoTitle('');
+    setNewTodoMemo('');
+    if (!newTodoAreaCode) {
+      const defaultArea =
+        areaFilter !== 'all'
+          ? areaFilter
+          : areasWithTodos[0]?.code ?? allAreas[0]?.code ?? '';
+      setNewTodoAreaCode(defaultArea);
+    }
+  };
+
+  const handleAddTodoSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!addingColumnId || !newTodoAreaCode || !newTodoTitle.trim()) {
+      return;
+    }
+    const targetCol = columns.find((c) => c.id === addingColumnId);
+    if (!targetCol) return;
+
+    const existingRecord = project.records[newTodoAreaCode];
+    const existingTodos = existingRecord?.todos ?? [];
+
+    setAddingSubmitting(true);
+    setBoardError(null);
+    try {
+      const updated = await saveAreaRecord(project.id, newTodoAreaCode, {
+        updatedAt: existingRecord?.updatedAt || getLocalDateTimeInputValue(),
+        memo: existingRecord?.memo ?? '',
+        color: existingRecord?.color ?? null,
+        isTarget: existingRecord?.isTarget ?? false,
+        targetDate: existingRecord?.targetDate ?? null,
+        manualCompleted: existingRecord?.manualCompleted ?? false,
+        updatedBy: existingRecord?.updatedBy ?? activeUserSnapshot,
+        todos: [
+          ...existingTodos.map((t) => ({
+            id: t.id,
+            title: t.title,
+            completed: t.completed,
+            memo: t.memo,
+            completedBy: t.completedBy ?? null,
+            kanbanColumnId: t.kanbanColumnId,
+            kanbanOrder: t.kanbanOrder,
+          })),
+          {
+            title: newTodoTitle.trim(),
+            completed: targetCol.isDone,
+            memo: newTodoMemo.trim(),
+            completedBy: targetCol.isDone ? activeUserSnapshot : null,
+            kanbanColumnId: targetCol.id,
+          },
+        ],
+      });
+      onProjectUpdated(updated);
+      setAddingColumnId(null);
+      setNewTodoTitle('');
+      setNewTodoMemo('');
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'ToDoの追加に失敗しました'
+      );
+    } finally {
+      setAddingSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="ToDo・メモ・エリアで検索"
+              className="w-56 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+            />
+          </div>
+
+          <select
+            value={areaFilter}
+            onChange={(e) => setAreaFilter(e.target.value)}
+            className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-slate-400 focus:bg-white focus:outline-none"
+          >
+            <option value="all">すべての{areaUnitLabel}</option>
+            {areasWithTodos.map((area) => (
+              <option key={area.code} value={area.code}>
+                {area.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setTargetOnly((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              targetOnly
+                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            <Target className="h-3.5 w-3.5" />
+            目標{areaUnitLabel}のみ
+          </button>
+
+          <span className="text-xs text-slate-500">
+            全 {totalTodoCount} 件のToDo（上にあるカードほど高優先度）
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenColumnsDialog}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+          >
+            <Columns3 className="h-3.5 w-3.5" />
+            列をカスタマイズ
+          </button>
+          {columns[0] && (
+            <button
+              type="button"
+              onClick={() => openAddForm(columns[0].id)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              ToDoを追加
+            </button>
+          )}
+        </div>
+      </div>
+
+      {boardError && (
+        <div className="flex items-center justify-between rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
+          <span>{boardError}</span>
+          <button
+            type="button"
+            onClick={() => setBoardError(null)}
+            className="rounded p-0.5 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex gap-4 overflow-x-auto pb-4">
+        {columns.map((col) => {
+          const allList = allCardsByColumn.get(col.id) ?? [];
+          const visibleList = filteredCardsByColumn.get(col.id) ?? [];
+          const isDropHere = dropTarget?.columnId === col.id;
+
+          return (
+            <div
+              key={col.id}
+              onDragOver={(e) => handleColumnDragOver(e, col.id, visibleList.length)}
+              onDrop={(e) => void handleDropOnColumn(e, col.id, visibleList.length)}
+              className={`flex min-h-[420px] w-80 shrink-0 flex-col rounded-2xl border bg-slate-100/80 transition-colors ${
+                isDropHere ? 'border-blue-400 bg-blue-50/40' : 'border-slate-200'
+              }`}
+            >
+              <div className="flex items-center justify-between border-b border-slate-200/80 px-3.5 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="h-3 w-3 shrink-0 rounded-full"
+                    style={{ backgroundColor: col.color }}
+                  />
+                  <h3 className="truncate text-sm font-bold text-slate-900">
+                    {col.name}
+                  </h3>
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-slate-600 shadow-2xs">
+                    {visibleList.length}
+                    {isFiltered && allList.length !== visibleList.length
+                      ? ` / ${allList.length}`
+                      : ''}
+                  </span>
+                  {col.isDone && (
+                    <span
+                      title="この列のToDoは完了扱いになります"
+                      className="inline-flex items-center gap-0.5 rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      完了
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openAddForm(col.id)}
+                  title={`${col.name} にToDoを追加`}
+                  className="rounded-lg p-1 text-slate-500 transition-colors hover:bg-white hover:text-slate-800"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+
+              {addingColumnId === col.id && (
+                <form
+                  onSubmit={handleAddTodoSubmit}
+                  className="m-2.5 space-y-2 rounded-xl border border-slate-300 bg-white p-3 shadow-sm"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-700">
+                      「{col.name}」に追加
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAddingColumnId(null)}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <select
+                    value={newTodoAreaCode}
+                    onChange={(e) => setNewTodoAreaCode(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-400 focus:bg-white focus:outline-none"
+                  >
+                    <option value="" disabled>
+                      {areaUnitLabel}を選択
+                    </option>
+                    {allAreas.map((area) => (
+                      <option key={area.code} value={area.code}>
+                        {area.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="text"
+                    value={newTodoTitle}
+                    onChange={(e) => setNewTodoTitle(e.target.value)}
+                    placeholder="ToDoタイトル"
+                    maxLength={200}
+                    required
+                    autoFocus
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
+                  />
+
+                  <textarea
+                    value={newTodoMemo}
+                    onChange={(e) => setNewTodoMemo(e.target.value)}
+                    placeholder="メモ（任意）"
+                    rows={2}
+                    maxLength={1000}
+                    className="w-full resize-none rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
+                  />
+
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAddingColumnId(null)}
+                      disabled={addingSubmitting}
+                      className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      キャンセル
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={addingSubmitting || !newTodoTitle.trim()}
+                      className="rounded-lg bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {addingSubmitting ? '追加中...' : '追加'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="flex-1 space-y-2 p-2.5">
+                {visibleList.length === 0 ? (
+                  <div
+                    className={`flex h-24 items-center justify-center rounded-xl border border-dashed text-xs text-slate-400 ${
+                      isDropHere
+                        ? 'border-blue-400 bg-blue-50 text-blue-600'
+                        : 'border-slate-300'
+                    }`}
+                  >
+                    {isDropHere ? 'ここにドロップ' : 'ToDoはありません'}
+                  </div>
+                ) : (
+                  visibleList.map((item, idx) => {
+                    const isDragging = draggedTodoId === item.todo.id;
+                    const showDropBefore =
+                      isDropHere && dropTarget?.displayIndex === idx;
+                    const showDropAfter =
+                      isDropHere &&
+                      idx === visibleList.length - 1 &&
+                      dropTarget?.displayIndex === visibleList.length;
+                    const actualRank =
+                      allList.findIndex((c) => c.todo.id === item.todo.id) + 1;
+
+                    return (
+                      <div key={item.todo.id}>
+                        {showDropBefore && (
+                          <div className="mb-2 h-1 rounded-full bg-blue-500" />
+                        )}
+                        <div
+                          draggable={!moving}
+                          onDragStart={(e) => handleDragStart(e, item.todo.id)}
+                          onDragEnd={handleDragEnd}
+                          onDragOver={(e) => handleCardDragOver(e, col.id, idx)}
+                          className={`group rounded-xl border bg-white p-3 shadow-2xs transition-all ${
+                            isDragging
+                              ? 'scale-[0.98] border-blue-300 opacity-40'
+                              : 'border-slate-200 hover:border-slate-300 hover:shadow-xs'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-400">
+                              <GripVertical className="h-3.5 w-3.5 cursor-grab text-slate-300 group-hover:text-slate-500" />
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                                #{actualRank}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={moving || actualRank <= 1}
+                                onClick={() =>
+                                  void performMove(
+                                    item.todo.id,
+                                    col.id,
+                                    Math.max(0, actualRank - 2)
+                                  )
+                                }
+                                title="優先度を上げる"
+                                className="rounded p-0.5 text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-slate-100 hover:text-slate-700 disabled:pointer-events-none disabled:opacity-0"
+                              >
+                                <ArrowUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={moving || actualRank >= allList.length}
+                                onClick={() =>
+                                  void performMove(item.todo.id, col.id, actualRank)
+                                }
+                                title="優先度を下げる"
+                                className="rounded p-0.5 text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-slate-100 hover:text-slate-700 disabled:pointer-events-none disabled:opacity-0"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+
+                              <select
+                                value={col.id}
+                                disabled={moving}
+                                onChange={(e) => {
+                                  const nextColId = e.target.value;
+                                  const nextColLen =
+                                    allCardsByColumn.get(nextColId)?.length ?? 0;
+                                  void performMove(
+                                    item.todo.id,
+                                    nextColId,
+                                    nextColLen
+                                  );
+                                }}
+                                aria-label="状態を変更"
+                                className="max-w-[110px] rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 focus:border-slate-400 focus:bg-white focus:outline-none"
+                              >
+                                {columns.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <p
+                            className={`mt-1.5 text-sm font-semibold leading-snug ${
+                              col.isDone
+                                ? 'text-slate-400 line-through'
+                                : 'text-slate-900'
+                            }`}
+                          >
+                            {item.todo.title}
+                          </p>
+
+                          {item.todo.memo && (
+                            <p className="mt-1.5 flex items-start gap-1 text-xs text-slate-500 line-clamp-2">
+                              <MessageSquare className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
+                              <span>{item.todo.memo}</span>
+                            </p>
+                          )}
+
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => onOpenArea(item.areaCode)}
+                              className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-200"
+                            >
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{
+                                  backgroundColor:
+                                    item.areaColor || project.color,
+                                }}
+                              />
+                              <MapPin className="h-2.5 w-2.5 text-slate-400" />
+                              {item.areaName}
+                            </button>
+
+                            <div className="flex items-center gap-1.5">
+                              {item.targetDate && (
+                                <TargetDateBadge
+                                  targetDate={item.targetDate}
+                                  isCompleted={col.isDone}
+                                  showDate={false}
+                                />
+                              )}
+                              {item.todo.completed && item.todo.completedBy && (
+                                <UserBadge user={item.todo.completedBy} size="xs" />
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        {showDropAfter && (
+                          <div className="mt-2 h-1 rounded-full bg-blue-500" />
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

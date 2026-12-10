@@ -12,12 +12,19 @@ import {
 import type {
   AreaSettingInput,
   AreaTodoSettingInput,
+  KanbanColumnInput,
   MapType,
   ProjectDetail,
   TodoItem,
   UserSnapshot,
 } from '../src/shared/types.ts';
-import { createProject, getProject, updateProject, upsertAreaRecord } from './db.ts';
+import {
+  createProject,
+  getProject,
+  moveKanbanTodo,
+  updateProject,
+  upsertAreaRecord,
+} from './db.ts';
 import { listUsers } from './usersDb.ts';
 
 export const AI_AGENT_USER_SNAPSHOT: UserSnapshot = {
@@ -598,6 +605,9 @@ export interface RemainingTodoEntry {
   isTarget: boolean;
   targetDate: string | null;
   daysRemaining: number | null;
+  kanbanColumnId: string;
+  kanbanColumnName: string;
+  kanbanOrder: number;
 }
 
 export interface UncompletedTargetAreaEntry {
@@ -651,6 +661,7 @@ export function agentGetRemainingTodos(
     filterAreaCode = resolved.code;
   }
 
+  const colNameById = new Map(project.kanbanColumns.map((c) => [c.id, c.name]));
   const now = new Date();
   const areas = getAreasForMapType(project.mapType);
   const remainingTodos: RemainingTodoEntry[] = [];
@@ -684,6 +695,9 @@ export function agentGetRemainingTodos(
           isTarget,
           targetDate,
           daysRemaining,
+          kanbanColumnId: todo.kanbanColumnId,
+          kanbanColumnName: colNameById.get(todo.kanbanColumnId) ?? todo.kanbanColumnId,
+          kanbanOrder: todo.kanbanOrder,
         });
       }
     }
@@ -717,6 +731,147 @@ export function agentGetRemainingTodos(
       remainingTodoCount: remainingTodos.length,
       remainingTodos,
       uncompletedTargetAreas,
+    },
+  };
+}
+
+export function agentUpdateKanbanColumns(
+  dataDir: string,
+  projectId: string,
+  columns: KanbanColumnInput[]
+): AgentResult<{ project: ProjectDetail }> {
+  if (!Array.isArray(columns) || columns.length === 0 || columns.length > 20) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'カンバン列は1〜20個の範囲で指定してください',
+    };
+  }
+  const normalized: KanbanColumnInput[] = [];
+  for (const col of columns) {
+    const name = typeof col.name === 'string' ? col.name.trim() : '';
+    if (!name || name.length > 40) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'カンバン列の名前は1〜40文字で指定してください',
+      };
+    }
+    if (col.color !== undefined && !isValidHexColor(col.color)) {
+      return {
+        ok: false,
+        status: 400,
+        error: `カンバン列「${name}」の配色形式が不正です`,
+      };
+    }
+    normalized.push({
+      id: typeof col.id === 'string' && col.id.trim() ? col.id.trim() : undefined,
+      name,
+      color: col.color,
+      isDone: Boolean(col.isDone),
+    });
+  }
+
+  const updated = updateProject(dataDir, projectId, { kanbanColumns: normalized });
+  if (!updated) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+  return { ok: true, data: { project: updated } };
+}
+
+export interface AgentMoveKanbanTodoInput {
+  todoId?: string;
+  area?: string;
+  title?: string;
+  targetColumn: string;
+  targetIndex?: number;
+  actor?: string | null;
+}
+
+export function agentMoveKanbanTodo(
+  dataDir: string,
+  projectId: string,
+  input: AgentMoveKanbanTodoInput
+): AgentResult<{ project: ProjectDetail; movedTodoId: string; targetColumnId: string }> {
+  const project = getProject(dataDir, projectId);
+  if (!project) {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+
+  const actorResult = resolveActorSnapshot(dataDir, input.actor);
+  if (!actorResult.ok) {
+    return actorResult;
+  }
+
+  const colQuery = input.targetColumn.trim();
+  const targetCol = project.kanbanColumns.find(
+    (c) => c.id === colQuery || c.name === colQuery
+  );
+  if (!targetCol) {
+    return {
+      ok: false,
+      status: 400,
+      error: `指定されたカンバン列「${input.targetColumn}」が見つかりません`,
+    };
+  }
+
+  let resolvedTodoId = input.todoId?.trim() ?? '';
+  if (!resolvedTodoId) {
+    if (!input.area || !input.title) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'todoId または area + title を指定してください',
+      };
+    }
+    const area = resolveAreaByQuery(project.mapType, input.area);
+    if (!area) {
+      return {
+        ok: false,
+        status: 400,
+        error: `指定されたエリア「${input.area}」が見つかりません`,
+      };
+    }
+    const record = project.records[area.code];
+    const matched = record?.todos.find((t) => t.title === input.title!.trim());
+    if (!matched) {
+      return {
+        ok: false,
+        status: 404,
+        error: `エリア「${area.name}」にToDo「${input.title}」が見つかりません`,
+      };
+    }
+    resolvedTodoId = matched.id;
+  }
+
+  const targetIndex =
+    typeof input.targetIndex === 'number' && Number.isInteger(input.targetIndex) && input.targetIndex >= 0
+      ? input.targetIndex
+      : 999999;
+
+  const moved = moveKanbanTodo(dataDir, projectId, {
+    todoId: resolvedTodoId,
+    targetColumnId: targetCol.id,
+    targetIndex,
+    actor: actorResult.data,
+  });
+
+  if (moved.status === 'not_found') {
+    return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
+  }
+  if (moved.status === 'todo_not_found') {
+    return { ok: false, status: 404, error: '指定されたToDoが見つかりません' };
+  }
+  if (moved.status === 'invalid_column') {
+    return { ok: false, status: 400, error: '指定されたカンバン列が見つかりません' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      project: moved.project,
+      movedTodoId: resolvedTodoId,
+      targetColumnId: targetCol.id,
     },
   };
 }

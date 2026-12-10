@@ -142,8 +142,18 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         completed: true,
         memo: '駅周辺を調査',
         completedBy: null,
+        kanbanColumnId: 'done',
+        kanbanOrder: 0,
       },
-      { id: 't2', title: '鎌倉市', completed: false, memo: '', completedBy: null },
+      {
+        id: 't2',
+        title: '鎌倉市',
+        completed: false,
+        memo: '',
+        completedBy: null,
+        kanbanColumnId: 'todo',
+        kanbanOrder: 0,
+      },
     ]);
 
     // 4. Complete remaining ToDo for Kanagawa -> reaches targetCount (2)
@@ -488,7 +498,15 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(getRes.status).toBe(200);
     const detail = ((await getRes.json()) as { project: ProjectDetail }).project;
     expect(detail.records['13'].todos).toEqual([
-      { id: 'todo-1', title: '新宿区', completed: true, memo: '', completedBy: null },
+      {
+        id: 'todo-1',
+        title: '新宿区',
+        completed: true,
+        memo: '',
+        completedBy: null,
+        kanbanColumnId: 'done',
+        kanbanOrder: 0,
+      },
     ]);
 
     const updateRes = await app.request(`/api/projects/${prevId}/areas/13`, {
@@ -563,8 +581,18 @@ describe('Map Todo API & per-project SQLite persistence', () => {
           completed: false,
           memo: 'みなとみらい',
           completedBy: null,
+          kanbanColumnId: 'todo',
+          kanbanOrder: 0,
         },
-        { id: 'todo-kamakura', title: '鎌倉市', completed: false, memo: '', completedBy: null },
+        {
+          id: 'todo-kamakura',
+          title: '鎌倉市',
+          completed: false,
+          memo: '',
+          completedBy: null,
+          kanbanColumnId: 'todo',
+          kanbanOrder: 1,
+        },
       ],
     });
 
@@ -638,6 +666,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       completed: true,
       memo: 'みなとみらい確認済',
       completedBy: null,
+      kanbanColumnId: 'done',
+      kanbanOrder: 0,
     });
     expect(afterPatch.records['14'].todos[2].title).toBe('川崎市');
     expect(afterPatch.records['14'].todos[2].completed).toBe(false);
@@ -750,6 +780,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         title: `Task ${idx + 1}`,
         completed: idx < done,
         memo: '',
+        kanbanColumnId: idx < done ? 'done' : 'todo',
+        kanbanOrder: idx,
       }));
 
     // 0/4 -> 0
@@ -1250,7 +1282,16 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         color: null,
         updatedAt: '',
         memo: '',
-        todos: [{ id: 'existing-1', title: '東京駅', completed: true, memo: '完了済み' }],
+        todos: [
+          {
+            id: 'existing-1',
+            title: '東京駅',
+            completed: true,
+            memo: '完了済み',
+            kanbanColumnId: 'done',
+            kanbanOrder: 0,
+          },
+        ],
       },
     };
 
@@ -1448,8 +1489,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         updatedAt: '2026-12-09T00:00:00Z',
         memo: '',
         todos: [
-          { id: 't1', title: ' 高尾山 ', completed: true, memo: '' },
-          { id: 't2', title: '東京駅', completed: false, memo: '' },
+          { id: 't1', title: ' 高尾山 ', completed: true, memo: '', kanbanColumnId: 'done', kanbanOrder: 0 },
+          { id: 't2', title: '東京駅', completed: false, memo: '', kanbanColumnId: 'todo', kanbanOrder: 0 },
         ],
       },
       '19': {
@@ -1463,7 +1504,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         updatedAt: '2026-12-09T00:00:00Z',
         memo: '',
         todos: [
-          { id: 't3', title: '雲取山', completed: true, memo: '' },
+          { id: 't3', title: '雲取山', completed: true, memo: '', kanbanColumnId: 'done', kanbanOrder: 1 },
         ],
       },
       '11': {
@@ -1477,7 +1518,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         updatedAt: '2026-12-09T00:00:00Z',
         memo: '',
         todos: [
-          { id: 't4', title: '雲取山', completed: false, memo: '' },
+          { id: 't4', title: '雲取山', completed: false, memo: '', kanbanColumnId: 'todo', kanbanOrder: 1 },
         ],
       },
     });
@@ -1704,5 +1745,175 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(legacyProject.gisLayers[0].todoSyncEnabled).toBe(false);
     expect(legacyProject.gisLayers[0].completedColor).toBe(DEFAULT_GIS_COMPLETED_COLOR);
     expect(legacyProject.gisLayers[0].todoMatchProperty).toBe('');
+  });
+
+  it('supports Kanban columns customization, cross-area priority ordering, completion sync, and MCP tools', async () => {
+    // 1. Create project with ToDos across two areas -> default 3 Kanban columns
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'カンバンテスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            todos: [
+              { id: 't-tokyo-1', title: '東京タスクA' },
+              { id: 't-tokyo-2', title: '東京タスクB' },
+            ],
+          },
+          '27': {
+            todos: [{ id: 't-osaka-1', title: '大阪タスクA' }],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectDetail }).project;
+    expect(created.kanbanColumns.map((c) => c.name)).toEqual([
+      '未着手',
+      '進行中',
+      '完了',
+    ]);
+    expect(created.records['13'].todos.map((t) => [t.kanbanColumnId, t.kanbanOrder])).toEqual([
+      ['todo', 0],
+      ['todo', 1],
+    ]);
+    expect(created.records['27'].todos[0].kanbanColumnId).toBe('todo');
+    expect(created.records['27'].todos[0].kanbanOrder).toBe(2);
+
+    // 2. Reorder within 'todo' column: move Osaka task to top (index 0)
+    const reorderRes = await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        todoId: 't-osaka-1',
+        targetColumnId: 'todo',
+        targetIndex: 0,
+      }),
+    });
+    expect(reorderRes.status).toBe(200);
+    const afterReorder = ((await reorderRes.json()) as { project: ProjectDetail }).project;
+    expect(afterReorder.records['27'].todos[0].kanbanOrder).toBe(0);
+    expect(afterReorder.records['13'].todos[0].kanbanOrder).toBe(1);
+    expect(afterReorder.records['13'].todos[1].kanbanOrder).toBe(2);
+
+    // 3. Move Tokyo task 1 to 'in_progress' -> still incomplete
+    const inProgRes = await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        todoId: 't-tokyo-1',
+        targetColumnId: 'in_progress',
+        targetIndex: 0,
+      }),
+    });
+    expect(inProgRes.status).toBe(200);
+    const afterInProg = ((await inProgRes.json()) as { project: ProjectDetail }).project;
+    expect(afterInProg.records['13'].todos[0].kanbanColumnId).toBe('in_progress');
+    expect(afterInProg.records['13'].todos[0].completed).toBe(false);
+
+    // 4. Move Osaka task to 'done' with actor -> completed = true & area 27 completed
+    const doneRes = await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        todoId: 't-osaka-1',
+        targetColumnId: 'done',
+        targetIndex: 0,
+        actor: { id: 'u1', name: '田中', icon: '👩', color: '#ec4899' },
+      }),
+    });
+    expect(doneRes.status).toBe(200);
+    const afterDone = ((await doneRes.json()) as { project: ProjectDetail }).project;
+    expect(afterDone.records['27'].isCompleted).toBe(true);
+    expect(afterDone.records['27'].todos[0].completed).toBe(true);
+    expect(afterDone.records['27'].todos[0].completedBy?.name).toBe('田中');
+    expect(afterDone.completedCount).toBe(1);
+
+    // 5. Customize columns: rename 'todo' -> 'バックログ', remove 'in_progress', add 'レビュー中'
+    //    t-tokyo-1 was in 'in_progress' (not done) -> should automatically move to 'バックログ' (first non-done col)
+    const customColsRes = await app.request(`/api/projects/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kanbanColumns: [
+          { id: 'todo', name: 'バックログ', color: '#64748b', isDone: false },
+          { id: 'review', name: 'レビュー中', color: '#f59e0b', isDone: false },
+          { id: 'done', name: '完了済み', color: '#10b981', isDone: true },
+        ],
+      }),
+    });
+    expect(customColsRes.status).toBe(200);
+    const afterCustomCols = ((await customColsRes.json()) as { project: ProjectDetail }).project;
+    expect(afterCustomCols.kanbanColumns.map((c) => c.name)).toEqual([
+      'バックログ',
+      'レビュー中',
+      '完了済み',
+    ]);
+    expect(afterCustomCols.records['13'].todos[0].kanbanColumnId).toBe('todo');
+    expect(afterCustomCols.records['27'].todos[0].kanbanColumnId).toBe('done');
+
+    // 6. Validation errors on kanban/move and kanbanColumns
+    const badMoveRes = await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        todoId: 't-tokyo-1',
+        targetColumnId: 'non_existent',
+        targetIndex: 0,
+      }),
+    });
+    expect(badMoveRes.status).toBe(400);
+
+    const emptyColsRes = await app.request(`/api/projects/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kanbanColumns: [] }),
+    });
+    expect(emptyColsRes.status).toBe(400);
+
+    // 7. MCP server tools: update_kanban_columns, move_kanban_todo, get_remaining_todos
+    const mcp = createMcpServer(tempDir);
+    const tools = (
+      mcp as unknown as {
+        _registeredTools: Record<
+          string,
+          { handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ isError?: boolean; content: Array<{ text: string }> }> }
+        >;
+      }
+    )._registeredTools;
+
+    const mcpMoveRes = await tools.move_kanban_todo.handler(
+      {
+        projectId: created.id,
+        area: '東京',
+        title: '東京タスクA',
+        targetColumn: 'レビュー中',
+        targetIndex: 0,
+      },
+      {}
+    );
+    expect(mcpMoveRes.isError).toBeFalsy();
+    const mcpMovedData = JSON.parse(mcpMoveRes.content[0].text) as {
+      project: ProjectDetail;
+      movedTodoId: string;
+      targetColumnId: string;
+    };
+    expect(mcpMovedData.targetColumnId).toBe('review');
+    expect(mcpMovedData.project.records['13'].todos[0].kanbanColumnId).toBe('review');
+
+    const mcpRemainingRes = await tools.get_remaining_todos.handler(
+      { projectId: created.id },
+      {}
+    );
+    expect(mcpRemainingRes.isError).toBeFalsy();
+    const remainingData = JSON.parse(mcpRemainingRes.content[0].text) as {
+      remainingTodos: Array<{ todoId: string; kanbanColumnName: string }>;
+    };
+    const tokyo1Remaining = remainingData.remainingTodos.find(
+      (t) => t.todoId === 't-tokyo-1'
+    );
+    expect(tokyo1Remaining?.kanbanColumnName).toBe('レビュー中');
   });
 });

@@ -1,10 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   CheckCircle2,
   Circle,
   Clock,
+  Columns3,
   Globe,
   Layers,
   Map as MapIcon,
@@ -26,6 +27,8 @@ import { GisFeaturePopup } from '../components/GisFeaturePopup.tsx';
 import { GisLayerPanel } from '../components/GisLayerPanel.tsx';
 import type { GisFeatureSelection } from '../components/GisOverlayLayer.tsx';
 import { JapanMap } from '../components/JapanMap.tsx';
+import { KanbanBoard } from '../components/KanbanBoard.tsx';
+import { KanbanColumnsDialog } from '../components/KanbanColumnsDialog.tsx';
 import { MunicipalityMapDialog } from '../components/MunicipalityMapDialog.tsx';
 import { ProjectSettingsDialog } from '../components/ProjectSettingsDialog.tsx';
 import { TargetDateBadge } from '../components/TargetDateBadge.tsx';
@@ -51,6 +54,22 @@ type FilterMode = 'all' | 'unchecked' | 'completed';
 
 export function ProjectMapPage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const viewMode = searchParams.get('view') === 'kanban' ? 'kanban' : 'map';
+  const setViewMode = (mode: 'map' | 'kanban') => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (mode === 'kanban') {
+          next.set('view', 'kanban');
+        } else {
+          next.delete('view');
+        }
+        return next;
+      },
+      { replace: true }
+    );
+  };
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [users, setUsers] = useState<MasterUser[]>([]);
   const [activeUserId, setActiveUserId] = useState<string | null>(null);
@@ -73,7 +92,16 @@ export function ProjectMapPage() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'areas'>('general');
   const [settingsInitialAreaCode, setSettingsInitialAreaCode] = useState<string | null>(null);
   const [gisPanelOpen, setGisPanelOpen] = useState(false);
+  const [kanbanColumnsOpen, setKanbanColumnsOpen] = useState(false);
   const [selectedGisFeature, setSelectedGisFeature] = useState<GisFeatureSelection | null>(null);
+
+  const activeUserSnapshot = useMemo<UserSnapshot | null>(() => {
+    if (!activeUserId) return null;
+    const found = users.find((u) => u.id === activeUserId);
+    return found
+      ? { id: found.id, name: found.name, icon: found.icon, color: found.color }
+      : null;
+  }, [users, activeUserId]);
 
   const loadProject = useCallback(async () => {
     if (!id) {
@@ -106,6 +134,7 @@ export function ProjectMapPage() {
         muniMapAreaCode ||
         settingsOpen ||
         gisPanelOpen ||
+        kanbanColumnsOpen ||
         dialogSubmitting
       ) {
         return;
@@ -436,6 +465,33 @@ export function ProjectMapPage() {
           </div>
 
           <div className="relative flex flex-wrap items-center gap-3">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('map')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
+                  viewMode === 'map'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <MapIcon className="h-3.5 w-3.5" />
+                地図
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('kanban')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
+                  viewMode === 'kanban'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Columns3 className="h-3.5 w-3.5" />
+                カンバン
+              </button>
+            </div>
+
             {project.isTargetAchieved ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700">
                 <Trophy className="h-3.5 w-3.5" />
@@ -493,7 +549,18 @@ export function ProjectMapPage() {
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
+      {viewMode === 'kanban' ? (
+        <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+          <KanbanBoard
+            project={project}
+            activeUserSnapshot={activeUserSnapshot}
+            onProjectUpdated={(updated) => setProject(updated)}
+            onOpenArea={(areaCode) => handleSelectArea(areaCode)}
+            onOpenColumnsDialog={() => setKanbanColumnsOpen(true)}
+          />
+        </main>
+      ) : (
+        <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
         <section className="lg:col-span-8 xl:col-span-9">
           {project.mapType === 'world' ? (
             <Suspense
@@ -737,6 +804,7 @@ export function ProjectMapPage() {
           </div>
         </aside>
       </main>
+      )}
 
       <AreaTooltip
         area={hoveredArea}
@@ -749,6 +817,7 @@ export function ProjectMapPage() {
         mapType={project.mapType}
         area={selectedArea}
         record={selectedAreaCode ? project.records[selectedAreaCode] : undefined}
+        kanbanColumns={project.kanbanColumns}
         accentColor={project.color}
         users={users}
         selectedUserId={activeUserId}
@@ -807,6 +876,13 @@ export function ProjectMapPage() {
         initialTab={settingsInitialTab}
         initialAreaCode={settingsInitialAreaCode}
         onClose={() => setSettingsOpen(false)}
+        onUpdated={(updated) => setProject(updated)}
+      />
+
+      <KanbanColumnsDialog
+        project={project}
+        isOpen={kanbanColumnsOpen}
+        onClose={() => setKanbanColumnsOpen(false)}
         onUpdated={(updated) => setProject(updated)}
       />
 
