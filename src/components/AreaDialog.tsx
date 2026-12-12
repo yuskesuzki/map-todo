@@ -7,6 +7,7 @@ import {
   ListTodo,
   MapPin,
   MessageSquare,
+  Pencil,
   RotateCcw,
   Search,
   Settings,
@@ -31,6 +32,7 @@ import type {
   UserSnapshot,
 } from '../shared/types.ts';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
@@ -80,6 +82,7 @@ export function AreaDialog({
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [editingMemoTodoIds, setEditingMemoTodoIds] = useState<Record<string, boolean>>({});
   const [todoSearch, setTodoSearch] = useState('');
+  const [editingTodo, setEditingTodo] = useState<TodoItem | null>(null);
   const [showUncheckedOnly, setShowUncheckedOnly] = useState(false);
 
   useEffect(() => {
@@ -550,6 +553,15 @@ export function AreaDialog({
                               >
                                 <MessageSquare className="h-3.5 w-3.5" />
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingTodo(todo)}
+                                title="ToDoを編集"
+                                aria-label={`${todo.title}を編集`}
+                                className="shrink-0 rounded p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
                             </div>
 
                             {isMemoEditing ? (
@@ -791,6 +803,44 @@ export function AreaDialog({
           </div>
         </form>
       </div>
+
+      <TodoEditDialog
+        open={Boolean(editingTodo)}
+        todo={editingTodo}
+        areaName={area.name}
+        columns={kanbanColumns ?? DEFAULT_KANBAN_COLUMNS}
+        onClose={() => setEditingTodo(null)}
+        onSave={(values) => {
+          if (!editingTodo) return;
+          const cols = kanbanColumns ?? DEFAULT_KANBAN_COLUMNS;
+          const targetCol = cols.find(
+            (c) => c.id === values.kanbanColumnId
+          );
+          const nextCompleted = targetCol
+            ? targetCol.isDone
+            : editingTodo.completed;
+          setTodos((prev) =>
+            prev.map((t) =>
+              t.id === editingTodo.id
+                ? {
+                    ...t,
+                    title: values.title,
+                    memo: values.memo,
+                    kanbanColumnId: values.kanbanColumnId,
+                    completed: nextCompleted,
+                    completedBy: nextCompleted
+                      ? t.completedBy ?? activeUserSnapshot
+                      : null,
+                  }
+                : t
+            )
+          );
+        }}
+        onDelete={() => {
+          if (!editingTodo) return;
+          setTodos((prev) => prev.filter((t) => t.id !== editingTodo.id));
+        }}
+      />
     </div>
   );
 }

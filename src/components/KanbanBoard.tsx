@@ -7,6 +7,7 @@ import {
   GripVertical,
   MapPin,
   MessageSquare,
+  Pencil,
   Plus,
   Search,
   Target,
@@ -22,6 +23,7 @@ import type {
   UserSnapshot,
 } from '../shared/types.ts';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
@@ -68,6 +70,8 @@ export function KanbanBoard({
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTodoMemo, setNewTodoMemo] = useState('');
   const [addingSubmitting, setAddingSubmitting] = useState(false);
+
+  const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
 
   const allAreas = useMemo(
     () => getAreasForMapType(project.mapType),
@@ -337,6 +341,81 @@ export function KanbanBoard({
     } finally {
       setAddingSubmitting(false);
     }
+  };
+
+  const handleEditTodoSave = async (values: {
+    title: string;
+    memo: string;
+    kanbanColumnId: string;
+  }) => {
+    if (!editingItem) return;
+    const existingRecord = project.records[editingItem.areaCode];
+    if (!existingRecord) return;
+    const targetCol = columns.find((c) => c.id === values.kanbanColumnId);
+    const nextCompleted = targetCol ? targetCol.isDone : editingItem.todo.completed;
+
+    const updated = await saveAreaRecord(project.id, editingItem.areaCode, {
+      updatedAt: existingRecord.updatedAt || getLocalDateTimeInputValue(),
+      memo: existingRecord.memo ?? '',
+      color: existingRecord.color ?? null,
+      isTarget: existingRecord.isTarget ?? false,
+      targetDate: existingRecord.targetDate ?? null,
+      manualCompleted: existingRecord.manualCompleted ?? false,
+      updatedBy: existingRecord.updatedBy ?? activeUserSnapshot,
+      todos: existingRecord.todos.map((t) => {
+        if (t.id !== editingItem.todo.id) {
+          return {
+            id: t.id,
+            title: t.title,
+            completed: t.completed,
+            memo: t.memo,
+            completedBy: t.completedBy ?? null,
+            kanbanColumnId: t.kanbanColumnId,
+            kanbanOrder: t.kanbanOrder,
+          };
+        }
+        return {
+          id: t.id,
+          title: values.title,
+          completed: nextCompleted,
+          memo: values.memo,
+          completedBy: nextCompleted
+            ? t.completedBy ?? activeUserSnapshot
+            : null,
+          kanbanColumnId: values.kanbanColumnId,
+          kanbanOrder: t.kanbanOrder,
+        };
+      }),
+    });
+    onProjectUpdated(updated);
+  };
+
+  const handleEditTodoDelete = async () => {
+    if (!editingItem) return;
+    const existingRecord = project.records[editingItem.areaCode];
+    if (!existingRecord) return;
+
+    const updated = await saveAreaRecord(project.id, editingItem.areaCode, {
+      updatedAt: existingRecord.updatedAt || getLocalDateTimeInputValue(),
+      memo: existingRecord.memo ?? '',
+      color: existingRecord.color ?? null,
+      isTarget: existingRecord.isTarget ?? false,
+      targetDate: existingRecord.targetDate ?? null,
+      manualCompleted: existingRecord.manualCompleted ?? false,
+      updatedBy: existingRecord.updatedBy ?? activeUserSnapshot,
+      todos: existingRecord.todos
+        .filter((t) => t.id !== editingItem.todo.id)
+        .map((t) => ({
+          id: t.id,
+          title: t.title,
+          completed: t.completed,
+          memo: t.memo,
+          completedBy: t.completedBy ?? null,
+          kanbanColumnId: t.kanbanColumnId,
+          kanbanOrder: t.kanbanOrder,
+        })),
+    });
+    onProjectUpdated(updated);
   };
 
   return (
@@ -715,6 +794,16 @@ export function KanbanBoard({
                                   </button>
                                 );
                               })()}
+
+                              <button
+                                type="button"
+                                onClick={() => setEditingItem(item)}
+                                title="ToDoを編集"
+                                aria-label={`${item.todo.title}を編集`}
+                                className="inline-flex items-center gap-0.5 rounded-md bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
                             </div>
 
                             <div className="flex items-center gap-1.5">
@@ -743,6 +832,16 @@ export function KanbanBoard({
           );
         })}
       </div>
+
+      <TodoEditDialog
+        open={Boolean(editingItem)}
+        todo={editingItem?.todo ?? null}
+        areaName={editingItem?.areaName}
+        columns={columns}
+        onClose={() => setEditingItem(null)}
+        onSave={handleEditTodoSave}
+        onDelete={handleEditTodoDelete}
+      />
     </div>
   );
 }
