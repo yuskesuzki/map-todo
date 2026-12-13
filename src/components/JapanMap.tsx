@@ -6,7 +6,7 @@ import {
   getContrastingTextColor,
 } from '../shared/colors.ts';
 import { projectJapanPoint } from '../shared/gis.ts';
-import type { AreaRecord, GisLayer } from '../shared/types.ts';
+import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import {
   GisOverlayLayer,
   type GisFeatureSelection,
@@ -18,6 +18,7 @@ interface JapanMapProps {
   accentColor: string;
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
+  kanbanColumns?: readonly KanbanColumn[];
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onSelectArea: (code: string) => void;
@@ -29,6 +30,7 @@ export function JapanMap({
   accentColor,
   highlightedAreaCode,
   gisLayers = [],
+  kanbanColumns,
   selectedGisFeatureKey,
   onSelectGisFeature,
   onSelectArea,
@@ -233,6 +235,7 @@ export function JapanMap({
                 layers={gisLayers}
                 projector={projectJapanPoint}
                 records={records}
+                kanbanColumns={kanbanColumns}
                 zoom={zoom}
                 baseStrokeWidth={2}
                 basePointRadius={6}

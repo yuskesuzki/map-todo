@@ -1621,6 +1621,78 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       fillOpacity: 0.8 * 0.4,
     });
 
+    // Kanban column colors take precedence over layer colors when matchedTodos & kanbanColumns are provided
+    const testColumns = [
+      { id: 'col-todo', name: '未着手', color: '#64748b', isDone: false, sortOrder: 0 },
+      { id: 'col-doing', name: '進行中', color: '#f59e0b', isDone: false, sortOrder: 1 },
+      { id: 'col-done', name: '完了', color: '#10b981', isDone: true, sortOrder: 2 },
+    ];
+    expect(
+      resolveGisFeatureVisualStyle(baseLayer, 'incomplete', {
+        matchedTodos: [
+          {
+            id: 't-1',
+            title: '東京駅',
+            completed: false,
+            memo: '',
+            kanbanColumnId: 'col-doing',
+            kanbanOrder: 0,
+          },
+        ],
+        kanbanColumns: testColumns,
+      }).color
+    ).toBe('#f59e0b');
+
+    // When multiple ToDos match, pick the earliest incomplete column (lowest sortOrder)
+    expect(
+      resolveGisFeatureVisualStyle(baseLayer, 'incomplete', {
+        matchedTodos: [
+          {
+            id: 't-2',
+            title: '複数',
+            completed: true,
+            memo: '',
+            kanbanColumnId: 'col-done',
+            kanbanOrder: 0,
+          },
+          {
+            id: 't-3',
+            title: '複数',
+            completed: false,
+            memo: '',
+            kanbanColumnId: 'col-doing',
+            kanbanOrder: 1,
+          },
+          {
+            id: 't-4',
+            title: '複数',
+            completed: false,
+            memo: '',
+            kanbanColumnId: 'col-todo',
+            kanbanOrder: 2,
+          },
+        ],
+        kanbanColumns: testColumns,
+      }).color
+    ).toBe('#64748b');
+
+    // When all matched ToDos are completed, use the done column color
+    expect(
+      resolveGisFeatureVisualStyle(baseLayer, 'completed', {
+        matchedTodos: [
+          {
+            id: 't-5',
+            title: '高尾山',
+            completed: true,
+            memo: '',
+            kanbanColumnId: 'col-done',
+            kanbanOrder: 0,
+          },
+        ],
+        kanbanColumns: testColumns,
+      }).color
+    ).toBe('#10b981');
+
     // 2. API POST/PATCH validation and persistence
     const createProjRes = await app.request('/api/projects', {
       method: 'POST',

@@ -5,7 +5,7 @@ import {
 } from '../data/worldMapData.ts';
 import { blendHexWithWhite, getAreaFillIntensity } from '../shared/colors.ts';
 import { projectWorldPoint } from '../shared/gis.ts';
-import type { AreaRecord, GisLayer } from '../shared/types.ts';
+import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import {
   GisOverlayLayer,
   type GisFeatureSelection,
@@ -17,6 +17,7 @@ interface WorldMapProps {
   accentColor: string;
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
+  kanbanColumns?: readonly KanbanColumn[];
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onSelectArea: (code: string) => void;
@@ -28,6 +29,7 @@ export function WorldMap({
   accentColor,
   highlightedAreaCode,
   gisLayers = [],
+  kanbanColumns,
   selectedGisFeatureKey,
   onSelectGisFeature,
   onSelectArea,
@@ -218,6 +220,7 @@ export function WorldMap({
                 layers={gisLayers}
                 projector={projectWorldPoint}
                 records={records}
+                kanbanColumns={kanbanColumns}
                 zoom={zoom}
                 baseStrokeWidth={1.4}
                 basePointRadius={4}

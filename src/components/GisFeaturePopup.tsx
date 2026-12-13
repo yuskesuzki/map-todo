@@ -5,12 +5,13 @@ import {
   resolveGisFeatureTodoMatch,
   resolveGisFeatureVisualStyle,
 } from '../shared/gis.ts';
-import type { AreaRecord, GisLayer } from '../shared/types.ts';
+import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import type { GisFeatureSelection } from './GisOverlayLayer.tsx';
 
 interface GisFeaturePopupProps {
   selection: GisFeatureSelection | null;
   records?: Record<string, AreaRecord>;
+  kanbanColumns?: readonly KanbanColumn[];
   allLayers?: GisLayer[];
   onClose: () => void;
 }
@@ -18,6 +19,7 @@ interface GisFeaturePopupProps {
 export function GisFeaturePopup({
   selection,
   records,
+  kanbanColumns,
   allLayers,
   onClose,
 }: GisFeaturePopupProps) {
@@ -30,7 +32,10 @@ export function GisFeaturePopup({
   const { layer, feature, clientX, clientY } = selection;
   const activeLayer = allLayers?.find((l) => l.id === layer.id) ?? layer;
   const todoMatch = resolveGisFeatureTodoMatch(feature, activeLayer, todoIndex);
-  const visualStyle = resolveGisFeatureVisualStyle(activeLayer, todoMatch.status);
+  const visualStyle = resolveGisFeatureVisualStyle(activeLayer, todoMatch.status, {
+    matchedTodos: todoMatch.matchedTodos,
+    kanbanColumns,
+  });
   const showTodoSection =
     activeLayer.todoSyncEnabled || todoMatch.matchedTodos.length > 0;
   const entries = Object.entries(feature.properties ?? {});

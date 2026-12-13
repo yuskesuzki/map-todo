@@ -7,7 +7,12 @@ import {
   resolveGisFeatureVisualStyle,
   type PointProjector,
 } from '../shared/gis.ts';
-import type { AreaRecord, GisFeature, GisLayer } from '../shared/types.ts';
+import type {
+  AreaRecord,
+  GisFeature,
+  GisLayer,
+  KanbanColumn,
+} from '../shared/types.ts';
 
 export interface GisFeatureSelection {
   layer: GisLayer;
@@ -19,6 +24,7 @@ export interface GisFeatureSelection {
 interface GisOverlayLayerProps {
   layers: GisLayer[];
   records?: Record<string, AreaRecord>;
+  kanbanColumns?: readonly KanbanColumn[];
   restrictAreaCode?: string;
   projector: PointProjector;
   zoom: number;
@@ -32,6 +38,7 @@ interface GisOverlayLayerProps {
 export function GisOverlayLayer({
   layers,
   records,
+  kanbanColumns,
   restrictAreaCode,
   projector,
   zoom,
@@ -79,7 +86,11 @@ export function GisOverlayLayer({
               : null;
             const style = resolveGisFeatureVisualStyle(
               layer,
-              todoMatch ? todoMatch.status : 'incomplete'
+              todoMatch ? todoMatch.status : 'incomplete',
+              {
+                matchedTodos: todoMatch?.matchedTodos,
+                kanbanColumns,
+              }
             );
 
             const handleClick = (e: React.MouseEvent) => {

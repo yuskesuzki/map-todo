@@ -580,6 +580,7 @@ export function ProjectMapPage() {
             >
               <WorldMap
                 records={project.records}
+                kanbanColumns={project.kanbanColumns}
                 accentColor={project.color}
                 highlightedAreaCode={hoveredAreaCode}
                 gisLayers={project.gisLayers}
@@ -596,6 +597,7 @@ export function ProjectMapPage() {
           ) : (
             <JapanMap
               records={project.records}
+              kanbanColumns={project.kanbanColumns}
               accentColor={project.color}
               highlightedAreaCode={hoveredAreaCode}
               gisLayers={project.gisLayers}
@@ -906,6 +908,7 @@ export function ProjectMapPage() {
       <GisFeaturePopup
         selection={selectedGisFeature}
         records={project.records}
+        kanbanColumns={project.kanbanColumns}
         allLayers={project.gisLayers}
         onClose={() => setSelectedGisFeature(null)}
       />

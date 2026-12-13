@@ -3,11 +3,13 @@ import {
   JAPAN_MAP_OKINAWA_PROJECTION,
 } from '../data/japanMapData.ts';
 import type { MunicipalityProjection } from '../data/municipalities/loader.ts';
+import { resolveKanbanColumnId } from './kanban.ts';
 import type {
   AreaRecord,
   GisFeature,
   GisGeometryType,
   GisLayer,
+  KanbanColumn,
   TodoItem,
 } from './types.ts';
 
@@ -434,9 +436,59 @@ export function resolveGisFeatureTodoMatch(
   };
 }
 
+export function resolveKanbanColorForMatchedTodos(
+  matchedTodos: readonly (TodoItem | GisMatchedTodo)[],
+  kanbanColumns: readonly KanbanColumn[]
+): string | null {
+  if (matchedTodos.length === 0 || kanbanColumns.length === 0) {
+    return null;
+  }
+
+  const todos = matchedTodos.map((item) => ('todo' in item ? item.todo : item));
+
+  const colMap = new Map<string, KanbanColumn>();
+  for (const col of kanbanColumns) {
+    colMap.set(col.id, col);
+  }
+
+  const pickBestColumn = (items: readonly TodoItem[]): KanbanColumn | null => {
+    let best: KanbanColumn | null = null;
+    for (const todo of items) {
+      const colId = colMap.has(todo.kanbanColumnId)
+        ? todo.kanbanColumnId
+        : resolveKanbanColumnId(kanbanColumns, todo.completed);
+      const col = colMap.get(colId);
+      if (!col) continue;
+      if (!best || col.sortOrder < best.sortOrder) {
+        best = col;
+      }
+    }
+    return best;
+  };
+
+  const incompleteTodos = todos.filter((t) => {
+    const colId = colMap.has(t.kanbanColumnId)
+      ? t.kanbanColumnId
+      : resolveKanbanColumnId(kanbanColumns, t.completed);
+    const col = colMap.get(colId);
+    return col ? !col.isDone : !t.completed;
+  });
+
+  const chosenCol =
+    incompleteTodos.length > 0
+      ? pickBestColumn(incompleteTodos)
+      : pickBestColumn(todos);
+
+  return chosenCol?.color || null;
+}
+
 export function resolveGisFeatureVisualStyle(
   layer: Pick<GisLayer, 'todoSyncEnabled' | 'color' | 'completedColor' | 'opacity'>,
-  status: GisFeatureTodoStatus
+  status: GisFeatureTodoStatus,
+  options?: {
+    matchedTodos?: readonly (TodoItem | GisMatchedTodo)[];
+    kanbanColumns?: readonly KanbanColumn[];
+  }
 ): GisFeatureVisualStyle {
   if (!layer.todoSyncEnabled) {
     return {
@@ -444,6 +496,19 @@ export function resolveGisFeatureVisualStyle(
       opacity: layer.opacity,
       fillOpacity: layer.opacity * 0.4,
     };
+  }
+  if (status !== 'unregistered' && options?.matchedTodos && options?.kanbanColumns) {
+    const kanbanColor = resolveKanbanColorForMatchedTodos(
+      options.matchedTodos,
+      options.kanbanColumns
+    );
+    if (kanbanColor) {
+      return {
+        color: kanbanColor,
+        opacity: layer.opacity,
+        fillOpacity: status === 'completed' ? layer.opacity * 0.45 : layer.opacity * 0.4,
+      };
+    }
   }
   if (status === 'completed') {
     return {
