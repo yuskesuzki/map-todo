@@ -913,6 +913,8 @@ export function ProjectMapPage() {
         allRecords={project.records}
         accentColor={project.color}
         gisLayers={project.gisLayers}
+        kanbanColumns={project.kanbanColumns}
+        selectedKanbanColumnIds={selectedKanbanColumnIds}
         selectedGisFeatureKey={
           selectedGisFeature
             ? `${selectedGisFeature.layer.id}:${selectedGisFeature.feature.id}`

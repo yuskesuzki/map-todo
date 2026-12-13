@@ -25,6 +25,7 @@ import type {
   AreaInfo,
   AreaRecord,
   GisLayer,
+  KanbanColumn,
   MasterUser,
   TodoItem,
   UpsertAreaRecordInput,
@@ -43,6 +44,8 @@ interface MunicipalityMapDialogProps {
   allRecords?: Record<string, AreaRecord>;
   accentColor: string;
   gisLayers?: GisLayer[];
+  kanbanColumns?: readonly KanbanColumn[];
+  selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onOpenGisPanel?: () => void;
@@ -63,6 +66,8 @@ export function MunicipalityMapDialog({
   allRecords,
   accentColor,
   gisLayers = [],
+  kanbanColumns,
+  selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
   onOpenGisPanel,
@@ -600,6 +605,8 @@ export function MunicipalityMapDialog({
                       layers={gisLayers}
                       projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
                       records={allRecords ?? (record ? { [record.areaCode]: record } : {})}
+                      kanbanColumns={kanbanColumns}
+                      selectedKanbanColumnIds={selectedKanbanColumnIds}
                       restrictAreaCode={area.code}
                       zoom={zoom}
                       baseStrokeWidth={1.3}
