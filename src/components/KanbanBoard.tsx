@@ -1,8 +1,18 @@
-import { useMemo, useState, type DragEvent, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+} from 'react';
 import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Columns3,
   GripVertical,
   MapPin,
@@ -72,6 +82,44 @@ export function KanbanBoard({
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
+  const updateScrollButtons = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 4);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  }, []);
+
+  useEffect(() => {
+    updateScrollButtons();
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => updateScrollButtons())
+        : null;
+    observer?.observe(el);
+    window.addEventListener('resize', updateScrollButtons);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateScrollButtons);
+    };
+  }, [updateScrollButtons, project.kanbanColumns.length]);
+
+  const scrollBoard = (direction: 'left' | 'right') => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollBy({
+      left: direction === 'left' ? -340 : 340,
+      behavior: 'smooth',
+    });
+  };
 
   const allAreas = useMemo(
     () => getAreasForMapType(project.mapType),
@@ -499,7 +547,34 @@ export function KanbanBoard({
         </div>
       )}
 
-      <div className="flex gap-4 overflow-x-auto pb-4">
+      <div className="relative">
+        {canScrollLeft && (
+          <button
+            type="button"
+            onClick={() => scrollBoard('left')}
+            title="左へスクロール"
+            aria-label="カンバンを左へスクロール"
+            className="absolute left-0 top-0 bottom-4 z-20 flex w-8 flex-col items-center justify-start gap-2 rounded-l-xl border border-slate-200/80 bg-white/85 pt-3 text-slate-600 shadow-sm backdrop-blur-xs transition hover:bg-white hover:text-slate-900"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+        )}
+        {canScrollRight && (
+          <button
+            type="button"
+            onClick={() => scrollBoard('right')}
+            title="右へスクロール"
+            aria-label="カンバンを右へスクロール"
+            className="absolute right-0 top-0 bottom-4 z-20 flex w-8 flex-col items-center justify-start gap-2 rounded-r-xl border border-slate-200/80 bg-white/85 pt-3 text-slate-600 shadow-sm backdrop-blur-xs transition hover:bg-white hover:text-slate-900"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        )}
+        <div
+          ref={scrollContainerRef}
+          onScroll={updateScrollButtons}
+          className="flex gap-4 overflow-x-auto pb-4"
+        >
         {columns.map((col) => {
           const allList = allCardsByColumn.get(col.id) ?? [];
           const visibleList = filteredCardsByColumn.get(col.id) ?? [];
@@ -831,6 +906,7 @@ export function KanbanBoard({
             </div>
           );
         })}
+        </div>
       </div>
 
       <TodoEditDialog
