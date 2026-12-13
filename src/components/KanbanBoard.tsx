@@ -6,10 +6,12 @@ import {
   useState,
   type DragEvent,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -82,6 +84,20 @@ export function KanbanBoard({
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
+
+  // 複数選択・ラバーバンド選択
+  const [selectedTodoIds, setSelectedTodoIds] = useState<Set<string>>(new Set());
+  const [lastSelectedTodoId, setLastSelectedTodoId] = useState<string | null>(null);
+  const [bulkTargetColumnId, setBulkTargetColumnId] = useState<string>('');
+  const [selectionRect, setSelectionRect] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
+  const boardWrapperRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const suppressNextCardClickRef = useRef(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
@@ -212,6 +228,102 @@ export function KanbanBoard({
     return total;
   }, [allCardsByColumn]);
 
+  const orderedVisibleTodoIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const col of columns) {
+      const list = filteredCardsByColumn.get(col.id) ?? [];
+      for (const item of list) {
+        ids.push(item.todo.id);
+      }
+    }
+    return ids;
+  }, [columns, filteredCardsByColumn]);
+
+  useEffect(() => {
+    if (!bulkTargetColumnId && columns.length > 0) {
+      setBulkTargetColumnId(columns[0].id);
+    } else if (
+      bulkTargetColumnId &&
+      !columns.some((c) => c.id === bulkTargetColumnId) &&
+      columns.length > 0
+    ) {
+      setBulkTargetColumnId(columns[0].id);
+    }
+  }, [columns, bulkTargetColumnId]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && selectedTodoIds.size > 0) {
+        setSelectedTodoIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedTodoIds.size]);
+
+  const toggleTodoSelection = (todoId: string, shiftKey = false) => {
+    if (shiftKey && lastSelectedTodoId && lastSelectedTodoId !== todoId) {
+      const startIdx = orderedVisibleTodoIds.indexOf(lastSelectedTodoId);
+      const endIdx = orderedVisibleTodoIds.indexOf(todoId);
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+        const rangeIds = orderedVisibleTodoIds.slice(from, to + 1);
+        setSelectedTodoIds((prev) => {
+          const next = new Set(prev);
+          for (const id of rangeIds) next.add(id);
+          return next;
+        });
+        setLastSelectedTodoId(todoId);
+        return;
+      }
+    }
+
+    setSelectedTodoIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(todoId)) {
+        next.delete(todoId);
+      } else {
+        next.add(todoId);
+      }
+      return next;
+    });
+    setLastSelectedTodoId(todoId);
+  };
+
+  const performBulkMove = async (todoIds: string[], targetColumnId: string) => {
+    if (moving || todoIds.length === 0 || !targetColumnId) return;
+    const idSet = new Set(todoIds);
+    const orderedIds = orderedVisibleTodoIds.filter((id) => idSet.has(id));
+    for (const id of todoIds) {
+      if (!orderedIds.includes(id)) orderedIds.push(id);
+    }
+
+    setBoardError(null);
+    setMoving(true);
+    try {
+      let latestProject: ProjectDetail | null = null;
+      for (const id of orderedIds) {
+        latestProject = await moveKanbanTodo(project.id, {
+          todoId: id,
+          targetColumnId,
+          targetIndex: 999999,
+          actor: activeUserSnapshot,
+        });
+      }
+      if (latestProject) {
+        onProjectUpdated(latestProject);
+      }
+      setSelectedTodoIds(new Set());
+      setLastSelectedTodoId(null);
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'ToDoの一括移動に失敗しました'
+      );
+    } finally {
+      setMoving(false);
+    }
+  };
+
   const performMove = async (
     todoId: string,
     targetColumnId: string,
@@ -320,8 +432,79 @@ export function KanbanBoard({
 
     if (!todoId) return;
 
+    if (selectedTodoIds.has(todoId) && selectedTodoIds.size > 1) {
+      await performBulkMove(Array.from(selectedTodoIds), columnId);
+      return;
+    }
+
     const actualIndex = resolveActualTargetIndex(todoId, columnId, displayIndex);
     await performMove(todoId, columnId, actualIndex);
+  };
+
+  const handleBoardMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.closest(
+        '[data-kanban-card="true"], button, input, textarea, select, a, label'
+      )
+    ) {
+      return;
+    }
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const additive = e.metaKey || e.ctrlKey || e.shiftKey;
+    const baseSelection = additive ? new Set(selectedTodoIds) : new Set<string>();
+    let active = false;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!active && Math.hypot(dx, dy) < 6) return;
+      active = true;
+
+      const curX = moveEvent.clientX;
+      const curY = moveEvent.clientY;
+      setSelectionRect({ startX, startY, currentX: curX, currentY: curY });
+
+      const left = Math.min(startX, curX);
+      const right = Math.max(startX, curX);
+      const top = Math.min(startY, curY);
+      const bottom = Math.max(startY, curY);
+
+      const next = new Set(baseSelection);
+      for (const [todoId, el] of cardRefs.current.entries()) {
+        const rect = el.getBoundingClientRect();
+        const intersects =
+          rect.left <= right &&
+          rect.right >= left &&
+          rect.top <= bottom &&
+          rect.bottom >= top;
+        if (intersects) {
+          next.add(todoId);
+        }
+      }
+      setSelectedTodoIds(next);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      if (active) {
+        suppressNextCardClickRef.current = true;
+        setTimeout(() => {
+          suppressNextCardClickRef.current = false;
+        }, 0);
+      } else if (!additive && selectedTodoIds.size > 0) {
+        setSelectedTodoIds(new Set());
+      }
+      setSelectionRect(null);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
   };
 
   const openAddForm = (columnId: string) => {
@@ -547,7 +730,61 @@ export function KanbanBoard({
         </div>
       )}
 
-      <div className="relative">
+      {/* カンバン列 */}
+      {selectedTodoIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-blue-900">
+            <span className="inline-flex items-center rounded-md bg-blue-600 px-2 py-0.5 text-[11px] font-bold text-white">
+              {selectedTodoIds.size}件選択中
+            </span>
+            <span className="hidden sm:inline font-normal text-blue-700">
+              ドラッグ＆ドロップまたは下の操作で別の列へ一括移動できます
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={bulkTargetColumnId}
+              onChange={(e) => setBulkTargetColumnId(e.target.value)}
+              disabled={moving}
+              aria-label="一括移動先の列"
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:border-blue-400 focus:outline-none"
+            >
+              {columns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={moving || !bulkTargetColumnId}
+              onClick={() =>
+                void performBulkMove(
+                  Array.from(selectedTodoIds),
+                  bulkTargetColumnId
+                )
+              }
+              className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
+            >
+              {moving ? '移動中...' : '一括移動'}
+            </button>
+            <button
+              type="button"
+              disabled={moving}
+              onClick={() => setSelectedTodoIds(new Set())}
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-50"
+            >
+              選択解除 (Esc)
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        ref={boardWrapperRef}
+        onMouseDown={handleBoardMouseDown}
+        className="relative select-none"
+      >
         {canScrollLeft && (
           <button
             type="button"
@@ -713,6 +950,12 @@ export function KanbanBoard({
                 ) : (
                   visibleList.map((item, idx) => {
                     const isDragging = draggedTodoId === item.todo.id;
+                    const isSelected = selectedTodoIds.has(item.todo.id);
+                    const isBulkDragging =
+                      draggedTodoId !== null &&
+                      selectedTodoIds.has(draggedTodoId) &&
+                      selectedTodoIds.size > 1 &&
+                      isSelected;
                     const showDropBefore =
                       isDropHere && dropTarget?.displayIndex === idx;
                     const showDropAfter =
@@ -728,18 +971,92 @@ export function KanbanBoard({
                           <div className="mb-2 h-1 rounded-full bg-blue-500" />
                         )}
                         <div
+                          ref={(el) => {
+                            if (el) {
+                              cardRefs.current.set(item.todo.id, el);
+                            } else {
+                              cardRefs.current.delete(item.todo.id);
+                            }
+                          }}
+                          data-kanban-card="true"
+                          tabIndex={0}
                           draggable={!moving}
+                          onClick={(e) => {
+                            if (suppressNextCardClickRef.current) return;
+                            const target = e.target as HTMLElement | null;
+                            if (
+                              target?.closest(
+                                'button, select, input, textarea, a'
+                              )
+                            ) {
+                              return;
+                            }
+                            if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                              e.preventDefault();
+                              toggleTodoSelection(item.todo.id, e.shiftKey);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                              const target = e.target as HTMLElement | null;
+                              if (
+                                target &&
+                                (target.tagName === 'INPUT' ||
+                                  target.tagName === 'TEXTAREA' ||
+                                  target.tagName === 'SELECT')
+                              ) {
+                                return;
+                              }
+                              const nextIdx =
+                                e.key === 'ArrowDown' ? idx + 1 : idx - 1;
+                              const nextItem = visibleList[nextIdx];
+                              if (nextItem) {
+                                e.preventDefault();
+                                cardRefs.current.get(nextItem.todo.id)?.focus();
+                              }
+                              return;
+                            }
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === ' ') {
+                              e.preventDefault();
+                              toggleTodoSelection(item.todo.id, e.shiftKey);
+                            } else if (e.key === 'Enter') {
+                              e.preventDefault();
+                              setEditingItem(item);
+                            }
+                          }}
                           onDragStart={(e) => handleDragStart(e, item.todo.id)}
                           onDragEnd={handleDragEnd}
                           onDragOver={(e) => handleCardDragOver(e, col.id, idx)}
-                          className={`group rounded-xl border bg-white p-3 shadow-2xs transition-all ${
-                            isDragging
+                          className={`group rounded-xl border bg-white p-3 shadow-2xs transition-all focus:outline-none focus:ring-2 focus:ring-blue-400 ${
+                            isDragging || isBulkDragging
                               ? 'scale-[0.98] border-blue-300 opacity-40'
+                              : isSelected
+                              ? 'border-blue-500 bg-blue-50/40 ring-2 ring-blue-200'
                               : 'border-slate-200 hover:border-slate-300 hover:shadow-xs'
                           }`}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-400">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleTodoSelection(item.todo.id, e.shiftKey);
+                                }}
+                                title={isSelected ? '選択解除' : '選択'}
+                                aria-label={`${item.todo.title}を選択`}
+                                aria-pressed={isSelected}
+                                className={`flex h-4 w-4 items-center justify-center rounded border transition ${
+                                  isSelected
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : selectedTodoIds.size > 0
+                                    ? 'border-slate-300 bg-white text-transparent hover:border-blue-400'
+                                    : 'border-slate-300 bg-white text-transparent opacity-0 group-hover:opacity-100 hover:border-blue-400'
+                                }`}
+                              >
+                                <Check className="h-3 w-3" />
+                              </button>
                               <GripVertical className="h-3.5 w-3.5 cursor-grab text-slate-300 group-hover:text-slate-500" />
                               <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
                                 #{actualRank}
@@ -918,6 +1235,18 @@ export function KanbanBoard({
         onSave={handleEditTodoSave}
         onDelete={handleEditTodoDelete}
       />
+
+      {selectionRect && (
+        <div
+          className="pointer-events-none fixed z-50 rounded border border-blue-500 bg-blue-500/15"
+          style={{
+            left: Math.min(selectionRect.startX, selectionRect.currentX),
+            top: Math.min(selectionRect.startY, selectionRect.currentY),
+            width: Math.abs(selectionRect.currentX - selectionRect.startX),
+            height: Math.abs(selectionRect.currentY - selectionRect.startY),
+          }}
+        />
+      )}
     </div>
   );
 }
