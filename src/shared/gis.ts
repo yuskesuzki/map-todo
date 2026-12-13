@@ -606,3 +606,37 @@ export function resolveGisFeatureVisualStyle(
     fillOpacity: Math.max(0.1, layer.opacity * 0.2),
   };
 }
+
+export function shouldShowGisFeatureForKanbanFilter(
+  layer: Pick<GisLayer, 'todoSyncEnabled'>,
+  matchedTodos: readonly (TodoItem | GisMatchedTodo)[] | undefined,
+  kanbanColumns: readonly KanbanColumn[] | undefined,
+  selectedKanbanColumnIds: ReadonlySet<string> | undefined
+): boolean {
+  if (!selectedKanbanColumnIds || selectedKanbanColumnIds.size === 0) {
+    return true;
+  }
+  if (!layer.todoSyncEnabled) {
+    return true;
+  }
+  if (!matchedTodos || matchedTodos.length === 0) {
+    return false;
+  }
+
+  const colIdSet =
+    kanbanColumns && kanbanColumns.length > 0
+      ? new Set(kanbanColumns.map((c) => c.id))
+      : null;
+
+  for (const item of matchedTodos) {
+    const todo = 'todo' in item ? item.todo : item;
+    const colId =
+      colIdSet && !colIdSet.has(todo.kanbanColumnId)
+        ? resolveKanbanColumnId(kanbanColumns!, todo.completed)
+        : todo.kanbanColumnId;
+    if (selectedKanbanColumnIds.has(colId)) {
+      return true;
+    }
+  }
+  return false;
+}

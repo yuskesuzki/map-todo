@@ -5,6 +5,7 @@ import {
   projectFeatureToSvg,
   resolveGisFeatureTodoMatch,
   resolveGisFeatureVisualStyle,
+  shouldShowGisFeatureForKanbanFilter,
   type PointProjector,
 } from '../shared/gis.ts';
 import type {
@@ -25,6 +26,7 @@ interface GisOverlayLayerProps {
   layers: GisLayer[];
   records?: Record<string, AreaRecord>;
   kanbanColumns?: readonly KanbanColumn[];
+  selectedKanbanColumnIds?: ReadonlySet<string>;
   restrictAreaCode?: string;
   projector: PointProjector;
   zoom: number;
@@ -39,6 +41,7 @@ export function GisOverlayLayer({
   layers,
   records,
   kanbanColumns,
+  selectedKanbanColumnIds,
   restrictAreaCode,
   projector,
   zoom,
@@ -84,6 +87,16 @@ export function GisOverlayLayer({
             const todoMatch = layer.todoSyncEnabled
               ? resolveGisFeatureTodoMatch(feature, layer, todoIndex, restrictAreaCode)
               : null;
+            if (
+              !shouldShowGisFeatureForKanbanFilter(
+                layer,
+                todoMatch?.matchedTodos,
+                kanbanColumns,
+                selectedKanbanColumnIds
+              )
+            ) {
+              return null;
+            }
             const style = resolveGisFeatureVisualStyle(
               layer,
               todoMatch ? todoMatch.status : 'incomplete',

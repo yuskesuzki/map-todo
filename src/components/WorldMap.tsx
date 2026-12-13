@@ -18,6 +18,7 @@ interface WorldMapProps {
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
   kanbanColumns?: readonly KanbanColumn[];
+  selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onSelectArea: (code: string) => void;
@@ -30,6 +31,7 @@ export function WorldMap({
   highlightedAreaCode,
   gisLayers = [],
   kanbanColumns,
+  selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
   onSelectArea,
@@ -221,6 +223,7 @@ export function WorldMap({
                 projector={projectWorldPoint}
                 records={records}
                 kanbanColumns={kanbanColumns}
+                selectedKanbanColumnIds={selectedKanbanColumnIds}
                 zoom={zoom}
                 baseStrokeWidth={1.4}
                 basePointRadius={4}

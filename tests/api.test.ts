@@ -29,6 +29,7 @@ import {
   projectWorldPoint,
   resolveGisFeatureTodoMatch,
   resolveGisFeatureVisualStyle,
+  shouldShowGisFeatureForKanbanFilter,
 } from '../src/shared/gis.ts';
 import {
   buildMergedAreaSettingsForGisTodos,
@@ -1695,6 +1696,67 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         kanbanColumns: testColumns,
       }).color
     ).toBe('#10b981');
+
+    // Kanban column filter for GIS features
+    const todoDoing = {
+      id: 't-doing',
+      title: '進行中ToDo',
+      completed: false,
+      memo: '',
+      kanbanColumnId: 'col-doing',
+      kanbanOrder: 0,
+    };
+    const todoDone = {
+      id: 't-done',
+      title: '完了ToDo',
+      completed: true,
+      memo: '',
+      kanbanColumnId: 'col-done',
+      kanbanOrder: 0,
+    };
+    expect(
+      shouldShowGisFeatureForKanbanFilter(baseLayer, [], testColumns, new Set())
+    ).toBe(true);
+    expect(
+      shouldShowGisFeatureForKanbanFilter(
+        { todoSyncEnabled: false },
+        [],
+        testColumns,
+        new Set(['col-doing'])
+      )
+    ).toBe(true);
+    expect(
+      shouldShowGisFeatureForKanbanFilter(
+        baseLayer,
+        [],
+        testColumns,
+        new Set(['col-doing'])
+      )
+    ).toBe(false);
+    expect(
+      shouldShowGisFeatureForKanbanFilter(
+        baseLayer,
+        [todoDoing],
+        testColumns,
+        new Set(['col-doing'])
+      )
+    ).toBe(true);
+    expect(
+      shouldShowGisFeatureForKanbanFilter(
+        baseLayer,
+        [todoDone],
+        testColumns,
+        new Set(['col-doing'])
+      )
+    ).toBe(false);
+    expect(
+      shouldShowGisFeatureForKanbanFilter(
+        baseLayer,
+        [todoDone],
+        testColumns,
+        new Set(['col-doing', 'col-done'])
+      )
+    ).toBe(true);
 
     // 2. API POST/PATCH validation and persistence
     const createProjRes = await app.request('/api/projects', {

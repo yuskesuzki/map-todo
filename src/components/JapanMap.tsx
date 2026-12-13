@@ -19,6 +19,7 @@ interface JapanMapProps {
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
   kanbanColumns?: readonly KanbanColumn[];
+  selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onSelectArea: (code: string) => void;
@@ -31,6 +32,7 @@ export function JapanMap({
   highlightedAreaCode,
   gisLayers = [],
   kanbanColumns,
+  selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
   onSelectArea,
@@ -236,6 +238,7 @@ export function JapanMap({
                 projector={projectJapanPoint}
                 records={records}
                 kanbanColumns={kanbanColumns}
+                selectedKanbanColumnIds={selectedKanbanColumnIds}
                 zoom={zoom}
                 baseStrokeWidth={2}
                 basePointRadius={6}
