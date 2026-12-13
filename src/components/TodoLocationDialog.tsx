@@ -22,6 +22,7 @@ import {
 } from '../api/geocoder.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
 import type { GisFeature, GisLayer, ProjectDetail } from '../shared/types.ts';
+import { OsmCoordinatePickerMap } from './OsmCoordinatePickerMap.tsx';
 
 export interface TodoLocationTarget {
   todoId: string;
@@ -466,6 +467,31 @@ export function TodoLocationDialog({
                 />
               </div>
             </div>
+
+            {(() => {
+              const parsedLat = Number(manualLat);
+              const parsedLng = Number(manualLng);
+              const hasValidCoords =
+                manualLat.trim() !== '' &&
+                manualLng.trim() !== '' &&
+                Number.isFinite(parsedLat) &&
+                Number.isFinite(parsedLng) &&
+                parsedLat >= -90 &&
+                parsedLat <= 90 &&
+                parsedLng >= -180 &&
+                parsedLng <= 180;
+              if (!hasValidCoords) return null;
+              return (
+                <OsmCoordinatePickerMap
+                  lat={parsedLat}
+                  lng={parsedLng}
+                  onChange={(nextLat, nextLng) => {
+                    setManualLat(nextLat.toFixed(6));
+                    setManualLng(nextLng.toFixed(6));
+                  }}
+                />
+              );
+            })()}
           </div>
 
           {/* 追加先GISレイヤー */}
