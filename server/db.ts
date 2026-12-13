@@ -6,13 +6,24 @@ import { getAreaByCode, getTotalCountForMapType } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
 import { isValidDateString } from '../src/shared/datetime.ts';
 import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../src/shared/kanban.ts';
+import {
+  bboxesIntersect,
+  computeFeaturesBBox,
+  computeGeometryBBox,
+  EXTERNAL_GIS_STORAGE_THRESHOLD,
+  normalizeGeometry,
+} from '../src/shared/gis.ts';
 import type {
   AreaRecord,
   AreaSettingInput,
   CreateGisLayerInput,
   CreateProjectInput,
+  GisBBox,
   GisFeature,
+  GisFeatureQueryParams,
+  GisFeatureQueryResult,
   GisLayer,
+  GisStorageType,
   KanbanColumn,
   KanbanColumnInput,
   MapType,
@@ -26,6 +37,14 @@ import type {
   UserSnapshot,
 } from '../src/shared/types.ts';
 import { DEFAULT_USER_COLOR, DEFAULT_USER_ICON } from '../src/shared/users.ts';
+import {
+  deleteFlatGeobufFile,
+  deleteProjectGisDir,
+  getGisExternalRelativePath,
+  readFlatGeobufFeatures,
+  serializeFeaturesToFlatGeobuf,
+  writeFlatGeobufFeatures,
+} from './gisStorage.ts';
 
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -156,10 +175,34 @@ function ensureSchema(db: DatabaseSync): void {
       todo_sync_enabled INTEGER NOT NULL DEFAULT 0,
       completed_color TEXT NOT NULL DEFAULT '#22c55e',
       todo_match_property TEXT NOT NULL DEFAULT '',
-      features_json TEXT NOT NULL,
+      storage_type TEXT NOT NULL DEFAULT 'sqlite',
+      external_path TEXT DEFAULT NULL,
+      feature_count INTEGER NOT NULL DEFAULT 0,
+      bbox_min_lng REAL DEFAULT NULL,
+      bbox_min_lat REAL DEFAULT NULL,
+      bbox_max_lng REAL DEFAULT NULL,
+      bbox_max_lat REAL DEFAULT NULL,
+      features_json TEXT NOT NULL DEFAULT '[]',
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS gis_features (
+      id TEXT NOT NULL,
+      layer_id TEXT NOT NULL,
+      geometry_type TEXT NOT NULL,
+      bbox_min_lng REAL DEFAULT NULL,
+      bbox_min_lat REAL DEFAULT NULL,
+      bbox_max_lng REAL DEFAULT NULL,
+      bbox_max_lat REAL DEFAULT NULL,
+      geometry_json TEXT NOT NULL,
+      properties_json TEXT NOT NULL DEFAULT '{}',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (layer_id, id),
+      FOREIGN KEY (layer_id) REFERENCES gis_layers(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_gis_features_layer_order ON gis_features(layer_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_gis_features_bbox ON gis_features(layer_id, bbox_min_lng, bbox_max_lng, bbox_min_lat, bbox_max_lat);
+    CREATE INDEX IF NOT EXISTS idx_gis_features_geom_type ON gis_features(layer_id, geometry_type);
     CREATE TABLE IF NOT EXISTS kanban_columns (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -272,6 +315,60 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!gisColNames.has('todo_match_property')) {
     db.exec("ALTER TABLE gis_layers ADD COLUMN todo_match_property TEXT NOT NULL DEFAULT '';");
+  }
+  if (!gisColNames.has('storage_type')) {
+    db.exec("ALTER TABLE gis_layers ADD COLUMN storage_type TEXT NOT NULL DEFAULT 'sqlite';");
+  }
+  if (!gisColNames.has('external_path')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN external_path TEXT DEFAULT NULL;');
+  }
+  if (!gisColNames.has('feature_count')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN feature_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!gisColNames.has('bbox_min_lng')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN bbox_min_lng REAL DEFAULT NULL;');
+  }
+  if (!gisColNames.has('bbox_min_lat')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN bbox_min_lat REAL DEFAULT NULL;');
+  }
+  if (!gisColNames.has('bbox_max_lng')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN bbox_max_lng REAL DEFAULT NULL;');
+  }
+  if (!gisColNames.has('bbox_max_lat')) {
+    db.exec('ALTER TABLE gis_layers ADD COLUMN bbox_max_lat REAL DEFAULT NULL;');
+  }
+
+  // Migrate legacy features_json rows into normalized gis_features table
+  const legacyGisRows = db
+    .prepare(
+      `SELECT id, features_json
+       FROM gis_layers
+       WHERE storage_type = 'sqlite' AND features_json != '[]' AND features_json != ''`
+    )
+    .all() as Array<{ id: string; features_json: string }>;
+
+  if (legacyGisRows.length > 0) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of legacyGisRows) {
+        let features: GisFeature[] = [];
+        try {
+          const parsed = JSON.parse(row.features_json);
+          if (Array.isArray(parsed)) {
+            features = parsed as GisFeature[];
+          }
+        } catch {
+          features = [];
+        }
+        insertSqliteGisFeatures(db, row.id, features);
+        refreshSqliteLayerStats(db, row.id);
+        db.prepare("UPDATE gis_layers SET features_json = '[]' WHERE id = ?").run(row.id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   if (tableExists(db, 'prefecture_records')) {
@@ -510,7 +607,152 @@ function applyKanbanColumns(db: DatabaseSync, columns: KanbanColumnInput[]): voi
   }
 }
 
-function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
+function rowToBBox(row: {
+  bbox_min_lng: number | null;
+  bbox_min_lat: number | null;
+  bbox_max_lng: number | null;
+  bbox_max_lat: number | null;
+}): GisBBox | null {
+  if (
+    typeof row.bbox_min_lng === 'number' &&
+    Number.isFinite(row.bbox_min_lng) &&
+    typeof row.bbox_min_lat === 'number' &&
+    Number.isFinite(row.bbox_min_lat) &&
+    typeof row.bbox_max_lng === 'number' &&
+    Number.isFinite(row.bbox_max_lng) &&
+    typeof row.bbox_max_lat === 'number' &&
+    Number.isFinite(row.bbox_max_lat)
+  ) {
+    return [
+      row.bbox_min_lng,
+      row.bbox_min_lat,
+      row.bbox_max_lng,
+      row.bbox_max_lat,
+    ];
+  }
+  return null;
+}
+
+function insertSqliteGisFeatures(
+  db: DatabaseSync,
+  layerId: string,
+  features: readonly GisFeature[],
+  startOrder = 0
+): void {
+  const stmt = db.prepare(
+    `INSERT OR REPLACE INTO gis_features (
+       id, layer_id, geometry_type,
+       bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+       geometry_json, properties_json, sort_order
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  for (let i = 0; i < features.length; i++) {
+    const feat = features[i];
+    const normalizedGeom = normalizeGeometry(feat.geometry);
+    if (!normalizedGeom) continue;
+    const bbox = computeGeometryBBox(normalizedGeom);
+    stmt.run(
+      feat.id,
+      layerId,
+      normalizedGeom.type,
+      bbox ? bbox[0] : null,
+      bbox ? bbox[1] : null,
+      bbox ? bbox[2] : null,
+      bbox ? bbox[3] : null,
+      JSON.stringify(normalizedGeom),
+      JSON.stringify(feat.properties ?? {}),
+      startOrder + i
+    );
+  }
+}
+
+function readSqliteGisFeatures(db: DatabaseSync, layerId: string): GisFeature[] {
+  const rows = db
+    .prepare(
+      `SELECT id, geometry_json, properties_json
+       FROM gis_features
+       WHERE layer_id = ?
+       ORDER BY sort_order ASC`
+    )
+    .all(layerId) as Array<{
+    id: string;
+    geometry_json: string;
+    properties_json: string;
+  }>;
+
+  const features: GisFeature[] = [];
+  for (const row of rows) {
+    try {
+      const parsedGeom = JSON.parse(row.geometry_json);
+      const normalizedGeom = normalizeGeometry(parsedGeom);
+      if (!normalizedGeom) continue;
+      let props: Record<string, unknown> = {};
+      try {
+        const parsedProps = JSON.parse(row.properties_json);
+        if (
+          parsedProps &&
+          typeof parsedProps === 'object' &&
+          !Array.isArray(parsedProps)
+        ) {
+          props = parsedProps as Record<string, unknown>;
+        }
+      } catch {
+        props = {};
+      }
+      features.push({
+        id: row.id,
+        geometry: normalizedGeom,
+        properties: props,
+      });
+    } catch {
+      // Skip malformed row
+    }
+  }
+  return features;
+}
+
+function refreshSqliteLayerStats(db: DatabaseSync, layerId: string): void {
+  const stats = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt,
+              MIN(bbox_min_lng) AS min_lng,
+              MIN(bbox_min_lat) AS min_lat,
+              MAX(bbox_max_lng) AS max_lng,
+              MAX(bbox_max_lat) AS max_lat
+       FROM gis_features
+       WHERE layer_id = ?`
+    )
+    .get(layerId) as {
+    cnt: number;
+    min_lng: number | null;
+    min_lat: number | null;
+    max_lng: number | null;
+    max_lat: number | null;
+  };
+
+  db.prepare(
+    `UPDATE gis_layers
+     SET feature_count = ?,
+         bbox_min_lng = ?,
+         bbox_min_lat = ?,
+         bbox_max_lng = ?,
+         bbox_max_lat = ?
+     WHERE id = ?`
+  ).run(
+    Number(stats?.cnt ?? 0),
+    stats?.min_lng ?? null,
+    stats?.min_lat ?? null,
+    stats?.max_lng ?? null,
+    stats?.max_lat ?? null,
+    layerId
+  );
+}
+
+function readProjectDetailFromDb(
+  db: DatabaseSync,
+  options: { includeGisFeatures?: boolean } = {}
+): ProjectDetail | null {
   const summary = readProjectSummaryFromDb(db);
   if (!summary) {
     return null;
@@ -590,11 +832,15 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
     };
   }
 
+  const includeGisFeatures = options.includeGisFeatures !== false;
+
   const gisRows = db
     .prepare(
       `SELECT id, name, color, opacity, visible, show_labels, label_property,
               todo_sync_enabled, completed_color, todo_match_property,
-              features_json, created_at
+              storage_type, external_path, feature_count,
+              bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+              created_at
        FROM gis_layers ORDER BY sort_order ASC, created_at ASC`
     )
     .all() as Array<{
@@ -608,20 +854,23 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
     todo_sync_enabled: number;
     completed_color: string;
     todo_match_property: string;
-    features_json: string;
+    storage_type: string;
+    external_path: string | null;
+    feature_count: number;
+    bbox_min_lng: number | null;
+    bbox_min_lat: number | null;
+    bbox_max_lng: number | null;
+    bbox_max_lat: number | null;
     created_at: string;
   }>;
 
   const gisLayers: GisLayer[] = gisRows.map((row) => {
-    let features: GisFeature[] = [];
-    try {
-      const parsed = JSON.parse(row.features_json);
-      if (Array.isArray(parsed)) {
-        features = parsed as GisFeature[];
-      }
-    } catch {
-      features = [];
-    }
+    const storageType: GisStorageType =
+      row.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+    const features =
+      includeGisFeatures && storageType === 'sqlite'
+        ? readSqliteGisFeatures(db, row.id)
+        : [];
     return {
       id: row.id,
       name: row.name,
@@ -633,6 +882,9 @@ function readProjectDetailFromDb(db: DatabaseSync): ProjectDetail | null {
       todoSyncEnabled: Boolean(row.todo_sync_enabled),
       completedColor: isValidHexColor(row.completed_color) ? row.completed_color : '#22c55e',
       todoMatchProperty: row.todo_match_property ?? '',
+      storageType,
+      featureCount: Number(row.feature_count ?? features.length),
+      bbox: rowToBBox(row),
       features,
       createdAt: row.created_at,
     };
@@ -1080,7 +1332,11 @@ export function listProjects(dataDir: string): ProjectSummary[] {
   return projects;
 }
 
-export function getProject(dataDir: string, projectId: string): ProjectDetail | null {
+export function getProject(
+  dataDir: string,
+  projectId: string,
+  options: { includeGisFeatures?: boolean } = {}
+): ProjectDetail | null {
   if (!isValidProjectId(projectId)) {
     return null;
   }
@@ -1092,9 +1348,75 @@ export function getProject(dataDir: string, projectId: string): ProjectDetail | 
   return withProjectDb(
     dataDir,
     projectId,
-    (db) => readProjectDetailFromDb(db),
+    (db) => readProjectDetailFromDb(db, options),
     { requireExistingMeta: true }
   );
+}
+
+export async function hydrateProjectExternalGisLayers(
+  dataDir: string,
+  project: ProjectDetail
+): Promise<ProjectDetail> {
+  const hasExternal = project.gisLayers.some(
+    (layer) => layer.storageType === 'flatgeobuf'
+  );
+  if (!hasExternal) {
+    return project;
+  }
+
+  const externalPathMap = withProjectDb(
+    dataDir,
+    project.id,
+    (db) => {
+      const rows = db
+        .prepare(
+          "SELECT id, external_path FROM gis_layers WHERE storage_type = 'flatgeobuf'"
+        )
+        .all() as Array<{ id: string; external_path: string | null }>;
+      const map = new Map<string, string>();
+      for (const r of rows) {
+        if (r.external_path) {
+          map.set(r.id, r.external_path);
+        }
+      }
+      return map;
+    },
+    { requireExistingMeta: true }
+  );
+
+  const hydratedLayers = await Promise.all(
+    project.gisLayers.map(async (layer) => {
+      if (layer.storageType !== 'flatgeobuf') {
+        return layer;
+      }
+      const extPath = externalPathMap.get(layer.id);
+      if (!extPath) {
+        return layer;
+      }
+      const features = await readFlatGeobufFeatures(dataDir, extPath);
+      return {
+        ...layer,
+        features,
+      };
+    })
+  );
+
+  return {
+    ...project,
+    gisLayers: hydratedLayers,
+  };
+}
+
+export async function getProjectAsync(
+  dataDir: string,
+  projectId: string,
+  options: { includeGisFeatures?: boolean } = {}
+): Promise<ProjectDetail | null> {
+  const project = getProject(dataDir, projectId, options);
+  if (!project || options.includeGisFeatures === false) {
+    return project;
+  }
+  return hydrateProjectExternalGisLayers(dataDir, project);
 }
 
 export function upsertAreaRecord(
@@ -1419,6 +1741,7 @@ export function deleteProject(dataDir: string, projectId: string): boolean {
   fs.rmSync(dbPath, { force: true });
   fs.rmSync(`${dbPath}-wal`, { force: true });
   fs.rmSync(`${dbPath}-shm`, { force: true });
+  deleteProjectGisDir(dataDir, projectId);
   return true;
 }
 
@@ -1426,11 +1749,11 @@ export type GisMutationResult =
   | { status: 'ok'; project: ProjectDetail }
   | { status: 'not_found' };
 
-export function createGisLayer(
+export async function createGisLayer(
   dataDir: string,
   projectId: string,
   input: CreateGisLayerInput
-): GisMutationResult {
+): Promise<GisMutationResult> {
   if (!isValidProjectId(projectId)) {
     return { status: 'not_found' };
   }
@@ -1439,7 +1762,27 @@ export function createGisLayer(
     return { status: 'not_found' };
   }
 
-  return withProjectDb(
+  const id = crypto.randomUUID();
+  const storageType: GisStorageType =
+    input.storageType === 'sqlite' || input.storageType === 'flatgeobuf'
+      ? input.storageType
+      : !input.todoSyncEnabled &&
+        input.features.length >= EXTERNAL_GIS_STORAGE_THRESHOLD
+      ? 'flatgeobuf'
+      : 'sqlite';
+
+  const externalPath =
+    storageType === 'flatgeobuf'
+      ? getGisExternalRelativePath(projectId, id)
+      : null;
+  const featureCount = input.features.length;
+  const bbox = computeFeaturesBBox(input.features);
+
+  if (storageType === 'flatgeobuf' && externalPath) {
+    writeFlatGeobufFeatures(dataDir, externalPath, input.features);
+  }
+
+  const dbResult = withProjectDb<GisMutationResult>(
     dataDir,
     projectId,
     (db) => {
@@ -1450,7 +1793,6 @@ export function createGisLayer(
         return { status: 'not_found' };
       }
 
-      const id = crypto.randomUUID();
       const now = new Date().toISOString();
       const name = input.name.trim().slice(0, 100);
       const color = isValidHexColor(input.color) ? input.color : '#ef4444';
@@ -1466,7 +1808,6 @@ export function createGisLayer(
         ? input.completedColor
         : '#22c55e';
       const todoMatchProperty = (input.todoMatchProperty ?? '').trim().slice(0, 100);
-      const featuresJson = JSON.stringify(input.features);
 
       const maxOrderRow = db
         .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM gis_layers')
@@ -1479,8 +1820,10 @@ export function createGisLayer(
           `INSERT INTO gis_layers (
              id, name, color, opacity, visible, show_labels, label_property,
              todo_sync_enabled, completed_color, todo_match_property,
+             storage_type, external_path, feature_count,
+             bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
              features_json, sort_order, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
         ).run(
           id,
           name,
@@ -1492,14 +1835,26 @@ export function createGisLayer(
           todoSyncEnabled,
           completedColor,
           todoMatchProperty,
-          featuresJson,
+          storageType,
+          externalPath,
+          featureCount,
+          bbox ? bbox[0] : null,
+          bbox ? bbox[1] : null,
+          bbox ? bbox[2] : null,
+          bbox ? bbox[3] : null,
           sortOrder,
           now
         );
+        if (storageType === 'sqlite') {
+          insertSqliteGisFeatures(db, id, input.features);
+        }
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
+        if (externalPath) {
+          deleteFlatGeobufFile(dataDir, externalPath);
+        }
         throw err;
       }
 
@@ -1508,14 +1863,26 @@ export function createGisLayer(
     },
     { requireExistingMeta: true }
   );
+
+  if (dbResult.status !== 'ok') {
+    if (externalPath) {
+      deleteFlatGeobufFile(dataDir, externalPath);
+    }
+    return dbResult;
+  }
+
+  return {
+    status: 'ok',
+    project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+  };
 }
 
-export function updateGisLayer(
+export async function updateGisLayer(
   dataDir: string,
   projectId: string,
   layerId: string,
   input: UpdateGisLayerInput
-): GisMutationResult {
+): Promise<GisMutationResult> {
   if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
     return { status: 'not_found' };
   }
@@ -1524,7 +1891,60 @@ export function updateGisLayer(
     return { status: 'not_found' };
   }
 
-  return withProjectDb(
+  const preRead = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const existing = db
+        .prepare(
+          `SELECT id, storage_type, external_path
+           FROM gis_layers WHERE id = ?`
+        )
+        .get(layerId) as
+        | { id: string; storage_type: string; external_path: string | null }
+        | undefined;
+      if (!existing) return null;
+      const currentStorage: GisStorageType =
+        existing.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+      const sqliteFeatures =
+        currentStorage === 'sqlite' && input.storageType === 'flatgeobuf'
+          ? readSqliteGisFeatures(db, layerId)
+          : null;
+      return {
+        currentStorage,
+        externalPath: existing.external_path,
+        sqliteFeatures,
+      };
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!preRead) {
+    return { status: 'not_found' };
+  }
+
+  const targetStorage: GisStorageType =
+    input.storageType === 'sqlite' || input.storageType === 'flatgeobuf'
+      ? input.storageType
+      : preRead.currentStorage;
+
+  let convertedFeatures: GisFeature[] | null = null;
+  let newExternalPath: string | null = preRead.externalPath;
+
+  if (targetStorage !== preRead.currentStorage) {
+    if (targetStorage === 'flatgeobuf') {
+      convertedFeatures = preRead.sqliteFeatures ?? [];
+      newExternalPath = getGisExternalRelativePath(projectId, layerId);
+      writeFlatGeobufFeatures(dataDir, newExternalPath, convertedFeatures);
+    } else {
+      convertedFeatures = preRead.externalPath
+        ? await readFlatGeobufFeatures(dataDir, preRead.externalPath)
+        : [];
+      newExternalPath = null;
+    }
+  }
+
+  const dbResult = withProjectDb<GisMutationResult>(
     dataDir,
     projectId,
     (db) => {
@@ -1534,7 +1954,9 @@ export function updateGisLayer(
       const existing = db
         .prepare(
           `SELECT id, name, color, opacity, visible, show_labels, label_property,
-                  todo_sync_enabled, completed_color, todo_match_property
+                  todo_sync_enabled, completed_color, todo_match_property,
+                  storage_type, external_path, feature_count,
+                  bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
            FROM gis_layers WHERE id = ?`
         )
         .get(layerId) as
@@ -1549,6 +1971,13 @@ export function updateGisLayer(
             todo_sync_enabled: number;
             completed_color: string;
             todo_match_property: string;
+            storage_type: string;
+            external_path: string | null;
+            feature_count: number;
+            bbox_min_lng: number | null;
+            bbox_min_lat: number | null;
+            bbox_max_lng: number | null;
+            bbox_max_lat: number | null;
           }
         | undefined;
       if (!meta || !existing) {
@@ -1593,12 +2022,21 @@ export function updateGisLayer(
           : existing.todo_match_property;
       const now = new Date().toISOString();
 
+      let nextFeatureCount = existing.feature_count;
+      let nextBBox = rowToBBox(existing);
+      if (convertedFeatures !== null) {
+        nextFeatureCount = convertedFeatures.length;
+        nextBBox = computeFeaturesBBox(convertedFeatures);
+      }
+
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(
           `UPDATE gis_layers
            SET name = ?, color = ?, opacity = ?, visible = ?, show_labels = ?, label_property = ?,
-               todo_sync_enabled = ?, completed_color = ?, todo_match_property = ?
+               todo_sync_enabled = ?, completed_color = ?, todo_match_property = ?,
+               storage_type = ?, external_path = ?, feature_count = ?,
+               bbox_min_lng = ?, bbox_min_lat = ?, bbox_max_lng = ?, bbox_max_lat = ?
            WHERE id = ?`
         ).run(
           nextName,
@@ -1610,12 +2048,30 @@ export function updateGisLayer(
           nextTodoSyncEnabled,
           nextCompletedColor,
           nextTodoMatchProperty,
+          targetStorage,
+          newExternalPath,
+          nextFeatureCount,
+          nextBBox ? nextBBox[0] : null,
+          nextBBox ? nextBBox[1] : null,
+          nextBBox ? nextBBox[2] : null,
+          nextBBox ? nextBBox[3] : null,
           layerId
         );
+
+        if (convertedFeatures !== null) {
+          db.prepare('DELETE FROM gis_features WHERE layer_id = ?').run(layerId);
+          if (targetStorage === 'sqlite') {
+            insertSqliteGisFeatures(db, layerId, convertedFeatures);
+          }
+        }
+
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
+        if (targetStorage === 'flatgeobuf' && newExternalPath) {
+          deleteFlatGeobufFile(dataDir, newExternalPath);
+        }
         throw err;
       }
 
@@ -1624,13 +2080,37 @@ export function updateGisLayer(
     },
     { requireExistingMeta: true }
   );
+
+  if (dbResult.status !== 'ok') {
+    if (
+      targetStorage === 'flatgeobuf' &&
+      targetStorage !== preRead.currentStorage &&
+      newExternalPath
+    ) {
+      deleteFlatGeobufFile(dataDir, newExternalPath);
+    }
+    return dbResult;
+  }
+
+  if (
+    targetStorage === 'sqlite' &&
+    preRead.currentStorage === 'flatgeobuf' &&
+    preRead.externalPath
+  ) {
+    deleteFlatGeobufFile(dataDir, preRead.externalPath);
+  }
+
+  return {
+    status: 'ok',
+    project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+  };
 }
 
-export function deleteGisLayer(
+export async function deleteGisLayer(
   dataDir: string,
   projectId: string,
   layerId: string
-): GisMutationResult {
+): Promise<GisMutationResult> {
   if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
     return { status: 'not_found' };
   }
@@ -1639,7 +2119,8 @@ export function deleteGisLayer(
     return { status: 'not_found' };
   }
 
-  return withProjectDb(
+  let deletedExternalPath: string | null = null;
+  const dbResult = withProjectDb<GisMutationResult>(
     dataDir,
     projectId,
     (db) => {
@@ -1649,6 +2130,14 @@ export function deleteGisLayer(
       if (!meta) {
         return { status: 'not_found' };
       }
+
+      const existing = db
+        .prepare('SELECT external_path FROM gis_layers WHERE id = ?')
+        .get(layerId) as { external_path: string | null } | undefined;
+      if (!existing) {
+        return { status: 'not_found' };
+      }
+      deletedExternalPath = existing.external_path;
 
       const now = new Date().toISOString();
       db.exec('BEGIN IMMEDIATE');
@@ -1670,6 +2159,19 @@ export function deleteGisLayer(
     },
     { requireExistingMeta: true }
   );
+
+  if (dbResult.status !== 'ok') {
+    return dbResult;
+  }
+
+  if (deletedExternalPath) {
+    deleteFlatGeobufFile(dataDir, deletedExternalPath);
+  }
+
+  return {
+    status: 'ok',
+    project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+  };
 }
 
 export type KanbanMoveResult =
@@ -1824,12 +2326,12 @@ export function moveKanbanTodo(
   );
 }
 
-export function upsertGisLayerFeature(
+export async function upsertGisLayerFeature(
   dataDir: string,
   projectId: string,
   layerId: string,
   feature: GisFeature
-): GisMutationResult {
+): Promise<GisMutationResult> {
   if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
     return { status: 'not_found' };
   }
@@ -1838,7 +2340,85 @@ export function upsertGisLayerFeature(
     return { status: 'not_found' };
   }
 
-  return withProjectDb(
+  const layerInfo = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const row = db
+        .prepare('SELECT storage_type, external_path FROM gis_layers WHERE id = ?')
+        .get(layerId) as
+        | { storage_type: string; external_path: string | null }
+        | undefined;
+      return row ?? null;
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!layerInfo) {
+    return { status: 'not_found' };
+  }
+
+  const storageType: GisStorageType =
+    layerInfo.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+
+  if (storageType === 'flatgeobuf') {
+    const relPath =
+      layerInfo.external_path ?? getGisExternalRelativePath(projectId, layerId);
+    const features = await readFlatGeobufFeatures(dataDir, relPath);
+    const existingIdx = features.findIndex((f) => f.id === feature.id);
+    if (existingIdx >= 0) {
+      features[existingIdx] = feature;
+    } else {
+      features.push(feature);
+    }
+    writeFlatGeobufFeatures(dataDir, relPath, features);
+    const nextBBox = computeFeaturesBBox(features);
+
+    const dbResult = withProjectDb<GisMutationResult>(
+      dataDir,
+      projectId,
+      (db) => {
+        const meta = db
+          .prepare('SELECT id FROM project_meta LIMIT 1')
+          .get() as { id: string } | undefined;
+        if (!meta) return { status: 'not_found' };
+        const now = new Date().toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare(
+            `UPDATE gis_layers
+             SET external_path = ?, feature_count = ?,
+                 bbox_min_lng = ?, bbox_min_lat = ?, bbox_max_lng = ?, bbox_max_lat = ?
+             WHERE id = ?`
+          ).run(
+            relPath,
+            features.length,
+            nextBBox ? nextBBox[0] : null,
+            nextBBox ? nextBBox[1] : null,
+            nextBBox ? nextBBox[2] : null,
+            nextBBox ? nextBBox[3] : null,
+            layerId
+          );
+          db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        const detail = readProjectDetailFromDb(db);
+        return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+      },
+      { requireExistingMeta: true }
+    );
+
+    if (dbResult.status !== 'ok') return dbResult;
+    return {
+      status: 'ok',
+      project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+    };
+  }
+
+  const dbResult = withProjectDb<GisMutationResult>(
     dataDir,
     projectId,
     (db) => {
@@ -1850,36 +2430,54 @@ export function upsertGisLayerFeature(
       }
 
       const layerRow = db
-        .prepare('SELECT features_json FROM gis_layers WHERE id = ?')
-        .get(layerId) as { features_json: string } | undefined;
+        .prepare('SELECT id FROM gis_layers WHERE id = ?')
+        .get(layerId) as { id: string } | undefined;
       if (!layerRow) {
         return { status: 'not_found' };
       }
 
-      let features: GisFeature[] = [];
-      try {
-        const parsed = JSON.parse(layerRow.features_json);
-        if (Array.isArray(parsed)) {
-          features = parsed as GisFeature[];
-        }
-      } catch {
-        features = [];
+      const normalizedGeom = normalizeGeometry(feature.geometry);
+      if (!normalizedGeom) {
+        return { status: 'not_found' };
       }
-
-      const existingIdx = features.findIndex((f) => f.id === feature.id);
-      if (existingIdx >= 0) {
-        features[existingIdx] = feature;
-      } else {
-        features.push(feature);
-      }
-
+      const bbox = computeGeometryBBox(normalizedGeom);
+      const maxOrderRow = db
+        .prepare(
+          'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM gis_features WHERE layer_id = ?'
+        )
+        .get(layerId) as { max_order: number };
+      const nextSortOrder = Number(maxOrderRow?.max_order ?? -1) + 1;
       const now = new Date().toISOString();
+
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.prepare('UPDATE gis_layers SET features_json = ? WHERE id = ?').run(
-          JSON.stringify(features),
-          layerId
+        db.prepare(
+          `INSERT INTO gis_features (
+             id, layer_id, geometry_type,
+             bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+             geometry_json, properties_json, sort_order
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(layer_id, id) DO UPDATE SET
+             geometry_type = excluded.geometry_type,
+             bbox_min_lng = excluded.bbox_min_lng,
+             bbox_min_lat = excluded.bbox_min_lat,
+             bbox_max_lng = excluded.bbox_max_lng,
+             bbox_max_lat = excluded.bbox_max_lat,
+             geometry_json = excluded.geometry_json,
+             properties_json = excluded.properties_json`
+        ).run(
+          feature.id,
+          layerId,
+          normalizedGeom.type,
+          bbox ? bbox[0] : null,
+          bbox ? bbox[1] : null,
+          bbox ? bbox[2] : null,
+          bbox ? bbox[3] : null,
+          JSON.stringify(normalizedGeom),
+          JSON.stringify(feature.properties ?? {}),
+          nextSortOrder
         );
+        refreshSqliteLayerStats(db, layerId);
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
       } catch (err) {
@@ -1892,14 +2490,20 @@ export function upsertGisLayerFeature(
     },
     { requireExistingMeta: true }
   );
+
+  if (dbResult.status !== 'ok') return dbResult;
+  return {
+    status: 'ok',
+    project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+  };
 }
 
-export function deleteGisLayerFeature(
+export async function deleteGisLayerFeature(
   dataDir: string,
   projectId: string,
   layerId: string,
   featureId: string
-): GisMutationResult {
+): Promise<GisMutationResult> {
   if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
     return { status: 'not_found' };
   }
@@ -1908,7 +2512,83 @@ export function deleteGisLayerFeature(
     return { status: 'not_found' };
   }
 
-  return withProjectDb(
+  const layerInfo = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const row = db
+        .prepare('SELECT storage_type, external_path FROM gis_layers WHERE id = ?')
+        .get(layerId) as
+        | { storage_type: string; external_path: string | null }
+        | undefined;
+      return row ?? null;
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!layerInfo) {
+    return { status: 'not_found' };
+  }
+
+  const storageType: GisStorageType =
+    layerInfo.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+
+  if (storageType === 'flatgeobuf') {
+    if (!layerInfo.external_path) {
+      return { status: 'not_found' };
+    }
+    const features = await readFlatGeobufFeatures(dataDir, layerInfo.external_path);
+    const nextFeatures = features.filter((f) => f.id !== featureId);
+    if (nextFeatures.length === features.length) {
+      return { status: 'not_found' };
+    }
+    writeFlatGeobufFeatures(dataDir, layerInfo.external_path, nextFeatures);
+    const nextBBox = computeFeaturesBBox(nextFeatures);
+
+    const dbResult = withProjectDb<GisMutationResult>(
+      dataDir,
+      projectId,
+      (db) => {
+        const meta = db
+          .prepare('SELECT id FROM project_meta LIMIT 1')
+          .get() as { id: string } | undefined;
+        if (!meta) return { status: 'not_found' };
+        const now = new Date().toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare(
+            `UPDATE gis_layers
+             SET feature_count = ?,
+                 bbox_min_lng = ?, bbox_min_lat = ?, bbox_max_lng = ?, bbox_max_lat = ?
+             WHERE id = ?`
+          ).run(
+            nextFeatures.length,
+            nextBBox ? nextBBox[0] : null,
+            nextBBox ? nextBBox[1] : null,
+            nextBBox ? nextBBox[2] : null,
+            nextBBox ? nextBBox[3] : null,
+            layerId
+          );
+          db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        const detail = readProjectDetailFromDb(db);
+        return detail ? { status: 'ok', project: detail } : { status: 'not_found' };
+      },
+      { requireExistingMeta: true }
+    );
+
+    if (dbResult.status !== 'ok') return dbResult;
+    return {
+      status: 'ok',
+      project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+    };
+  }
+
+  const dbResult = withProjectDb<GisMutationResult>(
     dataDir,
     projectId,
     (db) => {
@@ -1919,35 +2599,17 @@ export function deleteGisLayerFeature(
         return { status: 'not_found' };
       }
 
-      const layerRow = db
-        .prepare('SELECT features_json FROM gis_layers WHERE id = ?')
-        .get(layerId) as { features_json: string } | undefined;
-      if (!layerRow) {
-        return { status: 'not_found' };
-      }
-
-      let features: GisFeature[] = [];
-      try {
-        const parsed = JSON.parse(layerRow.features_json);
-        if (Array.isArray(parsed)) {
-          features = parsed as GisFeature[];
-        }
-      } catch {
-        features = [];
-      }
-
-      const nextFeatures = features.filter((f) => f.id !== featureId);
-      if (nextFeatures.length === features.length) {
-        return { status: 'not_found' };
-      }
-
       const now = new Date().toISOString();
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.prepare('UPDATE gis_layers SET features_json = ? WHERE id = ?').run(
-          JSON.stringify(nextFeatures),
-          layerId
-        );
+        const info = db
+          .prepare('DELETE FROM gis_features WHERE layer_id = ? AND id = ?')
+          .run(layerId, featureId);
+        if (info.changes === 0) {
+          db.exec('ROLLBACK');
+          return { status: 'not_found' };
+        }
+        refreshSqliteLayerStats(db, layerId);
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
       } catch (err) {
@@ -1960,4 +2622,266 @@ export function deleteGisLayerFeature(
     },
     { requireExistingMeta: true }
   );
+
+  if (dbResult.status !== 'ok') return dbResult;
+  return {
+    status: 'ok',
+    project: await hydrateProjectExternalGisLayers(dataDir, dbResult.project),
+  };
+}
+
+export type GisFeatureQueryOutcome =
+  | { status: 'ok'; result: GisFeatureQueryResult }
+  | { status: 'not_found' };
+
+export async function queryGisLayerFeatures(
+  dataDir: string,
+  projectId: string,
+  layerId: string,
+  query: GisFeatureQueryParams
+): Promise<GisFeatureQueryOutcome> {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  const dbSnapshot = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const layerRow = db
+        .prepare(
+          `SELECT id, storage_type, external_path, feature_count,
+                  bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
+           FROM gis_layers WHERE id = ?`
+        )
+        .get(layerId) as
+        | {
+            id: string;
+            storage_type: string;
+            external_path: string | null;
+            feature_count: number;
+            bbox_min_lng: number | null;
+            bbox_min_lat: number | null;
+            bbox_max_lng: number | null;
+            bbox_max_lat: number | null;
+          }
+        | undefined;
+      if (!layerRow) return null;
+
+      const storageType: GisStorageType =
+        layerRow.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+      const totalCount = Number(layerRow.feature_count ?? 0);
+      const layerBBox = rowToBBox(layerRow);
+
+      if (query.bbox && layerBBox && !bboxesIntersect(layerBBox, query.bbox)) {
+        return {
+          storageType,
+          externalPath: layerRow.external_path,
+          totalCount,
+          candidates: [] as GisFeature[],
+          earlyEmpty: true,
+        };
+      }
+
+      if (storageType === 'flatgeobuf') {
+        return {
+          storageType,
+          externalPath: layerRow.external_path,
+          totalCount,
+          candidates: null as GisFeature[] | null,
+          earlyEmpty: false,
+        };
+      }
+
+      const conditions = ['layer_id = ?'];
+      const params: Array<string | number> = [layerId];
+      if (query.bbox) {
+        conditions.push(
+          'bbox_max_lng >= ? AND bbox_min_lng <= ? AND bbox_max_lat >= ? AND bbox_min_lat <= ?'
+        );
+        params.push(query.bbox[0], query.bbox[2], query.bbox[1], query.bbox[3]);
+      }
+      if (query.geometryType) {
+        conditions.push('geometry_type = ?');
+        params.push(query.geometryType);
+      }
+
+      const rows = db
+        .prepare(
+          `SELECT id, geometry_json, properties_json
+           FROM gis_features
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY sort_order ASC`
+        )
+        .all(...params) as Array<{
+        id: string;
+        geometry_json: string;
+        properties_json: string;
+      }>;
+
+      const candidates: GisFeature[] = [];
+      for (const r of rows) {
+        try {
+          const geom = normalizeGeometry(JSON.parse(r.geometry_json));
+          if (!geom) continue;
+          let props: Record<string, unknown> = {};
+          try {
+            const parsedProps = JSON.parse(r.properties_json);
+            if (
+              parsedProps &&
+              typeof parsedProps === 'object' &&
+              !Array.isArray(parsedProps)
+            ) {
+              props = parsedProps as Record<string, unknown>;
+            }
+          } catch {
+            props = {};
+          }
+          candidates.push({ id: r.id, geometry: geom, properties: props });
+        } catch {
+          // Skip malformed
+        }
+      }
+
+      return {
+        storageType,
+        externalPath: null,
+        totalCount,
+        candidates,
+        earlyEmpty: false,
+      };
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!dbSnapshot) {
+    return { status: 'not_found' };
+  }
+
+  let candidates: GisFeature[];
+  if (dbSnapshot.earlyEmpty) {
+    candidates = [];
+  } else if (dbSnapshot.candidates !== null) {
+    candidates = dbSnapshot.candidates;
+  } else {
+    const raw = dbSnapshot.externalPath
+      ? await readFlatGeobufFeatures(dataDir, dbSnapshot.externalPath, query.bbox)
+      : [];
+    candidates = query.geometryType
+      ? raw.filter((f) => f.geometry.type === query.geometryType)
+      : raw;
+  }
+
+  const propKey = query.propertyKey?.trim();
+  const propVal = query.propertyValue;
+  const searchQ = query.q?.trim().toLowerCase();
+
+  const filtered = candidates.filter((feat) => {
+    if (propKey) {
+      if (!(propKey in feat.properties)) return false;
+      const val = feat.properties[propKey];
+      if (val === undefined || val === null) return false;
+      if (propVal !== undefined && String(val) !== propVal) return false;
+    }
+    if (searchQ) {
+      const idMatch = feat.id.toLowerCase().includes(searchQ);
+      const propMatch = Object.values(feat.properties).some((v) =>
+        v !== null && v !== undefined && String(v).toLowerCase().includes(searchQ)
+      );
+      if (!idMatch && !propMatch) return false;
+    }
+    return true;
+  });
+
+  const matchedCount = filtered.length;
+  const offset =
+    typeof query.offset === 'number' && Number.isFinite(query.offset) && query.offset >= 0
+      ? Math.floor(query.offset)
+      : 0;
+  const limit =
+    typeof query.limit === 'number' && Number.isFinite(query.limit) && query.limit > 0
+      ? Math.min(10000, Math.floor(query.limit))
+      : undefined;
+
+  const sliced =
+    limit !== undefined
+      ? filtered.slice(offset, offset + limit)
+      : offset > 0
+      ? filtered.slice(offset)
+      : filtered;
+
+  return {
+    status: 'ok',
+    result: {
+      layerId,
+      storageType: dbSnapshot.storageType,
+      totalCount: dbSnapshot.totalCount,
+      matchedCount,
+      features: sliced,
+    },
+  };
+}
+
+export type GisExportOutcome =
+  | { status: 'ok'; layerName: string; bytes: Uint8Array }
+  | { status: 'not_found' };
+
+export async function exportGisLayerFlatGeobuf(
+  dataDir: string,
+  projectId: string,
+  layerId: string
+): Promise<GisExportOutcome> {
+  if (!isValidProjectId(projectId) || !isValidProjectId(layerId)) {
+    return { status: 'not_found' };
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return { status: 'not_found' };
+  }
+
+  const info = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const row = db
+        .prepare('SELECT name, storage_type, external_path FROM gis_layers WHERE id = ?')
+        .get(layerId) as
+        | { name: string; storage_type: string; external_path: string | null }
+        | undefined;
+      if (!row) return null;
+      const storageType: GisStorageType =
+        row.storage_type === 'flatgeobuf' ? 'flatgeobuf' : 'sqlite';
+      const sqliteFeatures =
+        storageType === 'sqlite' ? readSqliteGisFeatures(db, layerId) : null;
+      return {
+        name: row.name,
+        storageType,
+        externalPath: row.external_path,
+        sqliteFeatures,
+      };
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!info) {
+    return { status: 'not_found' };
+  }
+
+  const features =
+    info.storageType === 'flatgeobuf' && info.externalPath
+      ? await readFlatGeobufFeatures(dataDir, info.externalPath)
+      : info.sqliteFeatures ?? [];
+
+  const bytes = serializeFeaturesToFlatGeobuf(features, {
+    includeInternalMetadata: false,
+  });
+  return {
+    status: 'ok',
+    layerName: info.name,
+    bytes,
+  };
 }

@@ -34,7 +34,7 @@ import {
   buildMergedAreaSettingsForGisTodos,
   detectAreasForGisLayer,
 } from '../src/shared/gisTodo.ts';
-import type { MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
+import type { GisFeature, MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
 import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
 
 describe('Map Todo API & per-project SQLite persistence', () => {
@@ -1243,6 +1243,9 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         todoSyncEnabled: false,
         completedColor: DEFAULT_GIS_COMPLETED_COLOR,
         todoMatchProperty: '',
+        storageType: 'sqlite',
+        featureCount: 3,
+        bbox: null,
         createdAt: '2026-12-08T00:00:00Z',
         features: [
           {
@@ -2222,5 +2225,373 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       {}
     );
     expect(badRes.isError).toBe(true);
+  });
+
+  it('normalizes SQLite GIS features, migrates legacy features_json, supports FlatGeobuf external storage, conversion, query API, and export', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'GISストレージテスト', mapType: 'japan' }),
+    });
+    expect(createRes.status).toBe(201);
+    const project = ((await createRes.json()) as { project: ProjectDetail }).project;
+
+    const sampleFeatures = [
+      {
+        id: 'station-tokyo',
+        geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+        properties: { name: '東京駅', category: 'station', meta: { lines: 10 } },
+      },
+      {
+        id: 'route-chuo',
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            [139.7671, 35.6812],
+            [139.7005, 35.6895],
+          ],
+        },
+        properties: { name: '中央線区間', category: 'line', meta: { rapid: true } },
+      },
+      {
+        id: 'park-osaka',
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [135.52, 34.68],
+              [135.53, 34.68],
+              [135.53, 34.69],
+              [135.52, 34.69],
+              [135.52, 34.68],
+            ],
+          ],
+        },
+        properties: { name: '大阪城公園', category: 'park', meta: { area: 'kansai' } },
+      },
+    ];
+
+    // 1. SQLite normalized storage
+    const sqlitePostRes = await app.request(`/api/projects/${project.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'SQLite正規化レイヤー',
+        storageType: 'sqlite',
+        features: sampleFeatures,
+      }),
+    });
+    expect(sqlitePostRes.status).toBe(201);
+    const afterSqlite = ((await sqlitePostRes.json()) as { project: ProjectDetail }).project;
+    const sqliteLayer = afterSqlite.gisLayers[0];
+    expect(sqliteLayer.storageType).toBe('sqlite');
+    expect(sqliteLayer.featureCount).toBe(3);
+    expect(sqliteLayer.bbox).toEqual([135.52, 34.68, 139.7671, 35.6895]);
+    expect(sqliteLayer.features).toHaveLength(3);
+
+    // Inspect SQLite directly: features_json is '[]' and gis_features has 3 rows
+    const dbCheck1 = new DatabaseSync(path.join(tempDir, `${project.id}.sqlite`));
+    try {
+      const layerRow = dbCheck1
+        .prepare('SELECT features_json, feature_count FROM gis_layers WHERE id = ?')
+        .get(sqliteLayer.id) as { features_json: string; feature_count: number };
+      expect(layerRow.features_json).toBe('[]');
+      expect(layerRow.feature_count).toBe(3);
+      const featRows = dbCheck1
+        .prepare('SELECT id, bbox_min_lng, bbox_max_lng FROM gis_features WHERE layer_id = ?')
+        .all(sqliteLayer.id) as Array<{ id: string; bbox_min_lng: number; bbox_max_lng: number }>;
+      expect(featRows).toHaveLength(3);
+    } finally {
+      dbCheck1.close();
+    }
+
+    // Upsert & delete single feature on SQLite layer
+    const upsertRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}/features`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sapporo-pt',
+          geometry: { type: 'Point', coordinates: [141.3545, 43.0618] },
+          properties: { name: '札幌駅', category: 'station' },
+        }),
+      }
+    );
+    expect(upsertRes.status).toBe(200);
+    const afterUpsert = ((await upsertRes.json()) as { project: ProjectDetail }).project;
+    expect(afterUpsert.gisLayers[0].featureCount).toBe(4);
+    expect(afterUpsert.gisLayers[0].bbox?.[2]).toBeCloseTo(141.3545, 4);
+
+    const delFeatRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}/features/sapporo-pt`,
+      { method: 'DELETE' }
+    );
+    expect(delFeatRes.status).toBe(200);
+    const afterDelFeat = ((await delFeatRes.json()) as { project: ProjectDetail }).project;
+    expect(afterDelFeat.gisLayers[0].featureCount).toBe(3);
+    expect(afterDelFeat.gisLayers[0].bbox).toEqual([135.52, 34.68, 139.7671, 35.6895]);
+
+    // 2. FlatGeobuf external storage (mixed geometry + string ID + nested props)
+    const fgbPostRes = await app.request(`/api/projects/${project.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'FGB外部レイヤー',
+        storageType: 'flatgeobuf',
+        features: sampleFeatures,
+      }),
+    });
+    expect(fgbPostRes.status).toBe(201);
+    const afterFgb = ((await fgbPostRes.json()) as { project: ProjectDetail }).project;
+    const fgbLayer = afterFgb.gisLayers[1];
+    expect(fgbLayer.storageType).toBe('flatgeobuf');
+    expect(fgbLayer.featureCount).toBe(3);
+    expect(fgbLayer.features).toHaveLength(3);
+    expect(fgbLayer.features[0]).toEqual(sampleFeatures[0]);
+    expect(fgbLayer.features[1]).toEqual(sampleFeatures[1]);
+    expect(fgbLayer.features[2]).toEqual(sampleFeatures[2]);
+
+    const expectedFgbPath = path.join(tempDir, 'gis', project.id, `${fgbLayer.id}.fgb`);
+    expect(fs.existsSync(expectedFgbPath)).toBe(true);
+
+    // Ensure gis_features has 0 rows for flatgeobuf layer
+    const dbCheck2 = new DatabaseSync(path.join(tempDir, `${project.id}.sqlite`));
+    try {
+      const fgbFeatCount = dbCheck2
+        .prepare('SELECT COUNT(*) AS cnt FROM gis_features WHERE layer_id = ?')
+        .get(fgbLayer.id) as { cnt: number };
+      expect(fgbFeatCount.cnt).toBe(0);
+    } finally {
+      dbCheck2.close();
+    }
+
+    // 3. Query extraction API consistency across SQLite and FlatGeobuf
+    const qQueries = [
+      'bbox=139.0,35.0,140.0,36.0',
+      'geometryType=Polygon',
+      'propertyKey=category&propertyValue=station',
+      'q=大阪',
+      'limit=1&offset=1',
+    ];
+    for (const qs of qQueries) {
+      const r1 = await app.request(
+        `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}/features?${qs}`
+      );
+      const r2 = await app.request(
+        `/api/projects/${project.id}/gis-layers/${fgbLayer.id}/features?${qs}`
+      );
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      const j1 = (await r1.json()) as {
+        matchedCount: number;
+        totalCount: number;
+        features: GisFeature[];
+      };
+      const j2 = (await r2.json()) as {
+        matchedCount: number;
+        totalCount: number;
+        features: GisFeature[];
+      };
+      expect(j1.totalCount).toBe(3);
+      expect(j2.totalCount).toBe(3);
+      expect(j1.matchedCount).toBe(j2.matchedCount);
+      expect(j1.features).toEqual(j2.features);
+    }
+
+    // Query validation errors
+    const badBboxRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}/features?bbox=140,35,139,36`
+    );
+    expect(badBboxRes.status).toBe(400);
+    const badGeomRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}/features?geometryType=Invalid`
+    );
+    expect(badGeomRes.status).toBe(400);
+
+    // 4. Lightweight project metadata query (?includeGisFeatures=false)
+    const metaOnlyRes = await app.request(
+      `/api/projects/${project.id}?includeGisFeatures=false`
+    );
+    expect(metaOnlyRes.status).toBe(200);
+    const metaOnly = ((await metaOnlyRes.json()) as { project: ProjectDetail }).project;
+    expect(metaOnly.gisLayers[0].features).toEqual([]);
+    expect(metaOnly.gisLayers[0].featureCount).toBe(3);
+    expect(metaOnly.gisLayers[1].features).toEqual([]);
+    expect(metaOnly.gisLayers[1].featureCount).toBe(3);
+
+    // 5. .fgb binary export endpoint for both SQLite and FlatGeobuf layers
+    for (const l of [sqliteLayer, fgbLayer]) {
+      const expRes = await app.request(
+        `/api/projects/${project.id}/gis-layers/${l.id}/export.fgb`
+      );
+      expect(expRes.status).toBe(200);
+      const buf = new Uint8Array(await expRes.arrayBuffer());
+      expect(String.fromCharCode(...buf.slice(0, 3))).toBe('fgb');
+    }
+
+    // 6. Single-feature upsert & delete on FlatGeobuf layer
+    const fgbUpsert = await app.request(
+      `/api/projects/${project.id}/gis-layers/${fgbLayer.id}/features`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'fukuoka-pt',
+          geometry: { type: 'Point', coordinates: [130.4017, 33.5902] },
+          properties: { name: '博多駅' },
+        }),
+      }
+    );
+    expect(fgbUpsert.status).toBe(200);
+    const afterFgbUpsert = ((await fgbUpsert.json()) as { project: ProjectDetail }).project;
+    expect(afterFgbUpsert.gisLayers[1].featureCount).toBe(4);
+
+    const fgbDelFeat = await app.request(
+      `/api/projects/${project.id}/gis-layers/${fgbLayer.id}/features/fukuoka-pt`,
+      { method: 'DELETE' }
+    );
+    expect(fgbDelFeat.status).toBe(200);
+    const afterFgbDelFeat = ((await fgbDelFeat.json()) as { project: ProjectDetail }).project;
+    expect(afterFgbDelFeat.gisLayers[1].featureCount).toBe(3);
+
+    // 7. Bidirectional storage conversion: flatgeobuf -> sqlite -> flatgeobuf
+    const toSqliteRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${fgbLayer.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storageType: 'sqlite' }),
+      }
+    );
+    expect(toSqliteRes.status).toBe(200);
+    const afterToSqlite = ((await toSqliteRes.json()) as { project: ProjectDetail }).project;
+    expect(afterToSqlite.gisLayers[1].storageType).toBe('sqlite');
+    expect(afterToSqlite.gisLayers[1].features).toHaveLength(3);
+    expect(fs.existsSync(expectedFgbPath)).toBe(false);
+
+    const toFgbRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${fgbLayer.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storageType: 'flatgeobuf' }),
+      }
+    );
+    expect(toFgbRes.status).toBe(200);
+    const afterToFgb = ((await toFgbRes.json()) as { project: ProjectDetail }).project;
+    expect(afterToFgb.gisLayers[1].storageType).toBe('flatgeobuf');
+    expect(afterToFgb.gisLayers[1].features).toHaveLength(3);
+    expect(fs.existsSync(expectedFgbPath)).toBe(true);
+
+    // 8. Cleanup on layer delete and project delete
+    const delLayerRes = await app.request(
+      `/api/projects/${project.id}/gis-layers/${fgbLayer.id}`,
+      { method: 'DELETE' }
+    );
+    expect(delLayerRes.status).toBe(200);
+    expect(fs.existsSync(expectedFgbPath)).toBe(false);
+
+    // Convert remaining SQLite layer to FGB, then delete project -> directory removed
+    const toFgb2 = await app.request(
+      `/api/projects/${project.id}/gis-layers/${sqliteLayer.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storageType: 'flatgeobuf' }),
+      }
+    );
+    expect(toFgb2.status).toBe(200);
+    const projectGisDir = path.join(tempDir, 'gis', project.id);
+    expect(fs.existsSync(projectGisDir)).toBe(true);
+
+    const delProjRes = await app.request(`/api/projects/${project.id}`, {
+      method: 'DELETE',
+    });
+    expect(delProjRes.status).toBe(200);
+    expect(fs.existsSync(projectGisDir)).toBe(false);
+
+    // 9. Auto-migration of legacy gis_layers.features_json with real features
+    const legacyId = 'legacy-gis-features-mig';
+    const legacyDbPath = path.join(tempDir, `${legacyId}.sqlite`);
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE project_meta (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          color TEXT NOT NULL DEFAULT '#22c55e',
+          map_type TEXT NOT NULL DEFAULT 'japan',
+          target_count INTEGER NOT NULL DEFAULT 47,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE area_records (
+          area_code TEXT PRIMARY KEY,
+          area_name TEXT NOT NULL,
+          manual_completed INTEGER NOT NULL DEFAULT 1,
+          color TEXT DEFAULT NULL,
+          updated_at TEXT NOT NULL,
+          memo TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE gis_layers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          color TEXT NOT NULL DEFAULT '#ef4444',
+          opacity REAL NOT NULL DEFAULT 0.75,
+          visible INTEGER NOT NULL DEFAULT 1,
+          show_labels INTEGER NOT NULL DEFAULT 1,
+          label_property TEXT NOT NULL DEFAULT 'name',
+          features_json TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO project_meta (id, name, description, color, map_type, target_count, created_at, updated_at)
+        VALUES ('${legacyId}', '旧GIS移行', '', '#22c55e', 'japan', 47, '2026-12-08T00:00:00.000Z', '2026-12-08T00:00:00.000Z');
+      `);
+      legacyDb
+        .prepare(
+          `INSERT INTO gis_layers (id, name, color, opacity, visible, show_labels, label_property, features_json, sort_order, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          'legacy-l1',
+          '移行レイヤー',
+          '#ef4444',
+          0.8,
+          1,
+          1,
+          'name',
+          JSON.stringify(sampleFeatures.slice(0, 2)),
+          0,
+          '2026-12-08T00:00:00.000Z'
+        );
+    } finally {
+      legacyDb.close();
+    }
+
+    const migratedRes = await app.request(`/api/projects/${legacyId}`);
+    expect(migratedRes.status).toBe(200);
+    const migratedProject = ((await migratedRes.json()) as { project: ProjectDetail }).project;
+    expect(migratedProject.gisLayers).toHaveLength(1);
+    expect(migratedProject.gisLayers[0].storageType).toBe('sqlite');
+    expect(migratedProject.gisLayers[0].featureCount).toBe(2);
+    expect(migratedProject.gisLayers[0].features).toHaveLength(2);
+
+    const legacyCheck = new DatabaseSync(legacyDbPath);
+    try {
+      const row = legacyCheck
+        .prepare('SELECT features_json, feature_count FROM gis_layers WHERE id = ?')
+        .get('legacy-l1') as { features_json: string; feature_count: number };
+      expect(row.features_json).toBe('[]');
+      expect(row.feature_count).toBe(2);
+      const cnt = legacyCheck
+        .prepare('SELECT COUNT(*) AS c FROM gis_features WHERE layer_id = ?')
+        .get('legacy-l1') as { c: number };
+      expect(cnt.c).toBe(2);
+    } finally {
+      legacyCheck.close();
+    }
   });
 });

@@ -13,7 +13,10 @@ import { normalizeGeometry } from '../src/shared/gis.ts';
 import type {
   AreaSettingInput,
   AreaTodoSettingInput,
+  GisBBox,
   GisFeature,
+  GisGeometryType,
+  GisStorageType,
   KanbanColumnInput,
   MapType,
   UpsertAreaTodoInput,
@@ -42,11 +45,15 @@ import {
   deleteGisLayer,
   deleteGisLayerFeature,
   deleteProject,
+  exportGisLayerFlatGeobuf,
   getDefaultDataDir,
   getProject,
+  getProjectAsync,
+  hydrateProjectExternalGisLayers,
   isValidProjectId,
   listProjects,
   moveKanbanTodo,
+  queryGisLayerFeatures,
   updateGisLayer,
   updateProject,
   upsertAreaRecord,
@@ -466,10 +473,17 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
   if (result.status === 'invalid_area') {
     return c.json({ error: '指定されたエリアコードは対象地図に存在しません' }, 400);
   }
-  return c.json({ project: result.project });
+  return c.json({
+    project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+  });
 }
 
-function handleDeleteArea(c: Context, dataDir: string, id: string, areaCode: string) {
+async function handleDeleteArea(
+  c: Context,
+  dataDir: string,
+  id: string,
+  areaCode: string
+) {
   if (!isValidProjectId(id)) {
     return c.json({ error: 'プロジェクトが見つかりません' }, 404);
   }
@@ -481,7 +495,9 @@ function handleDeleteArea(c: Context, dataDir: string, id: string, areaCode: str
   if (result.status === 'invalid_area') {
     return c.json({ error: '指定されたエリアコードは対象地図に存在しません' }, 400);
   }
-  return c.json({ project: result.project });
+  return c.json({
+    project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+  });
 }
 
 export function createApp(
@@ -691,13 +707,14 @@ export function createApp(
     return c.json({ project }, 201);
   });
 
-  app.get('/api/projects/:id', (c) => {
+  app.get('/api/projects/:id', async (c) => {
     const id = c.req.param('id');
     if (!isValidProjectId(id)) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
 
-    const project = getProject(dataDir, id);
+    const includeGisFeatures = c.req.query('includeGisFeatures') !== 'false';
+    const project = await getProjectAsync(dataDir, id, { includeGisFeatures });
     if (!project) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
@@ -803,7 +820,9 @@ export function createApp(
     if (!updated) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
-    return c.json({ project: updated });
+    return c.json({
+      project: await hydrateProjectExternalGisLayers(dataDir, updated),
+    });
   });
 
   app.patch('/api/projects/:id/kanban/move', async (c) => {
@@ -860,7 +879,9 @@ export function createApp(
     if (result.status === 'invalid_column') {
       return c.json({ error: '指定されたカンバン列が見つかりません' }, 400);
     }
-    return c.json({ project: result.project });
+    return c.json({
+      project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+    });
   });
 
   app.put('/api/projects/:id/areas/:code', async (c) => {
@@ -1006,6 +1027,7 @@ export function createApp(
       todoSyncEnabled?: unknown;
       completedColor?: unknown;
       todoMatchProperty?: unknown;
+      storageType?: unknown;
       features?: unknown;
     };
     try {
@@ -1017,6 +1039,14 @@ export function createApp(
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name || name.length > 100) {
       return c.json({ error: 'レイヤー名は1〜100文字で入力してください' }, 400);
+    }
+
+    let storageType: GisStorageType | undefined;
+    if (body.storageType !== undefined) {
+      if (body.storageType !== 'sqlite' && body.storageType !== 'flatgeobuf') {
+        return c.json({ error: 'ストレージ種別の指定が不正です' }, 400);
+      }
+      storageType = body.storageType;
     }
 
     const parsedStyle = parseGisLayerStyleBody(body);
@@ -1052,9 +1082,10 @@ export function createApp(
       });
     }
 
-    const result = createGisLayer(dataDir, id, {
+    const result = await createGisLayer(dataDir, id, {
       name,
       ...parsedStyle.style,
+      storageType,
       features,
     });
     if (result.status === 'not_found') {
@@ -1080,6 +1111,7 @@ export function createApp(
       todoSyncEnabled?: unknown;
       completedColor?: unknown;
       todoMatchProperty?: unknown;
+      storageType?: unknown;
     };
     try {
       body = await c.req.json();
@@ -1093,14 +1125,23 @@ export function createApp(
       }
     }
 
+    let storageType: GisStorageType | undefined;
+    if (body.storageType !== undefined) {
+      if (body.storageType !== 'sqlite' && body.storageType !== 'flatgeobuf') {
+        return c.json({ error: 'ストレージ種別の指定が不正です' }, 400);
+      }
+      storageType = body.storageType;
+    }
+
     const parsedStyle = parseGisLayerStyleBody(body);
     if (!parsedStyle.ok) {
       return c.json({ error: parsedStyle.error }, 400);
     }
 
-    const result = updateGisLayer(dataDir, id, layerId, {
+    const result = await updateGisLayer(dataDir, id, layerId, {
       name: typeof body.name === 'string' ? body.name : undefined,
       ...parsedStyle.style,
+      storageType,
     });
     if (result.status === 'not_found') {
       return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
@@ -1108,14 +1149,111 @@ export function createApp(
     return c.json({ project: result.project });
   });
 
-  app.delete('/api/projects/:id/gis-layers/:layerId', (c) => {
+  app.delete('/api/projects/:id/gis-layers/:layerId', async (c) => {
     const id = c.req.param('id');
     const layerId = c.req.param('layerId');
-    const result = deleteGisLayer(dataDir, id, layerId);
+    const result = await deleteGisLayer(dataDir, id, layerId);
     if (result.status === 'not_found') {
       return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
     }
     return c.json({ project: result.project });
+  });
+
+  app.get('/api/projects/:id/gis-layers/:layerId/features', async (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    if (!isValidProjectId(id) || !isValidProjectId(layerId)) {
+      return c.json({ error: 'レイヤーが見つかりません' }, 404);
+    }
+
+    let bbox: GisBBox | undefined;
+    const rawBBox = c.req.query('bbox');
+    if (rawBBox !== undefined && rawBBox !== '') {
+      const parts = rawBBox.split(',').map((s) => Number(s.trim()));
+      if (
+        parts.length !== 4 ||
+        parts.some((n) => !Number.isFinite(n)) ||
+        parts[0] > parts[2] ||
+        parts[1] > parts[3]
+      ) {
+        return c.json(
+          { error: 'bbox は minLng,minLat,maxLng,maxLat の4数値で指定してください' },
+          400
+        );
+      }
+      bbox = [parts[0], parts[1], parts[2], parts[3]];
+    }
+
+    const validGeomTypes = new Set<GisGeometryType>([
+      'Point',
+      'MultiPoint',
+      'LineString',
+      'MultiLineString',
+      'Polygon',
+      'MultiPolygon',
+    ]);
+    const rawGeomType = c.req.query('geometryType');
+    let geometryType: GisGeometryType | undefined;
+    if (rawGeomType !== undefined && rawGeomType !== '') {
+      if (!validGeomTypes.has(rawGeomType as GisGeometryType)) {
+        return c.json({ error: 'geometryType の指定が不正です' }, 400);
+      }
+      geometryType = rawGeomType as GisGeometryType;
+    }
+
+    const rawLimit = c.req.query('limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10000) {
+        return c.json({ error: 'limit は1〜10000の整数で指定してください' }, 400);
+      }
+      limit = parsed;
+    }
+
+    const rawOffset = c.req.query('offset');
+    let offset: number | undefined;
+    if (rawOffset !== undefined && rawOffset !== '') {
+      const parsed = Number(rawOffset);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        return c.json({ error: 'offset は0以上の整数で指定してください' }, 400);
+      }
+      offset = parsed;
+    }
+
+    const propertyKey = c.req.query('propertyKey');
+    const propertyValue = c.req.query('propertyValue');
+    const q = c.req.query('q');
+
+    const outcome = await queryGisLayerFeatures(dataDir, id, layerId, {
+      bbox,
+      geometryType,
+      propertyKey: propertyKey !== undefined && propertyKey !== '' ? propertyKey : undefined,
+      propertyValue: propertyValue !== undefined ? propertyValue : undefined,
+      q: q !== undefined && q !== '' ? q : undefined,
+      limit,
+      offset,
+    });
+    if (outcome.status === 'not_found') {
+      return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
+    }
+    return c.json(outcome.result);
+  });
+
+  app.get('/api/projects/:id/gis-layers/:layerId/export.fgb', async (c) => {
+    const id = c.req.param('id');
+    const layerId = c.req.param('layerId');
+    const outcome = await exportGisLayerFlatGeobuf(dataDir, id, layerId);
+    if (outcome.status === 'not_found') {
+      return c.json({ error: 'レイヤーまたはプロジェクトが見つかりません' }, 404);
+    }
+    return new Response(Buffer.from(outcome.bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="${layerId}.fgb"`,
+      },
+    });
   });
 
   app.put('/api/projects/:id/gis-layers/:layerId/features', async (c) => {
@@ -1146,7 +1284,7 @@ export function createApp(
         ? (body.properties as Record<string, unknown>)
         : {};
 
-    const result = upsertGisLayerFeature(dataDir, id, layerId, {
+    const result = await upsertGisLayerFeature(dataDir, id, layerId, {
       id: featId,
       geometry: normalizedGeom,
       properties: props,
@@ -1157,11 +1295,11 @@ export function createApp(
     return c.json({ project: result.project });
   });
 
-  app.delete('/api/projects/:id/gis-layers/:layerId/features/:featureId', (c) => {
+  app.delete('/api/projects/:id/gis-layers/:layerId/features/:featureId', async (c) => {
     const id = c.req.param('id');
     const layerId = c.req.param('layerId');
     const featureId = c.req.param('featureId');
-    const result = deleteGisLayerFeature(dataDir, id, layerId, featureId);
+    const result = await deleteGisLayerFeature(dataDir, id, layerId, featureId);
     if (result.status === 'not_found') {
       return c.json({ error: '地物またはレイヤーが見つかりません' }, 404);
     }
@@ -1173,12 +1311,12 @@ export function createApp(
     return c.json({ projects: listProjects(dataDir) });
   });
 
-  app.get('/api/agent/projects/:id', (c) => {
+  app.get('/api/agent/projects/:id', async (c) => {
     const id = c.req.param('id');
     if (!isValidProjectId(id)) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }
-    const project = getProject(dataDir, id);
+    const project = await getProjectAsync(dataDir, id);
     if (!project) {
       return c.json({ error: 'プロジェクトが見つかりません' }, 404);
     }

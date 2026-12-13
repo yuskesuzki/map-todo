@@ -3,6 +3,8 @@ import type {
   CreateProjectInput,
   CreateUserInput,
   GisFeature,
+  GisFeatureQueryParams,
+  GisFeatureQueryResult,
   MasterUser,
   MoveKanbanTodoInput,
   ProjectDetail,
@@ -219,4 +221,45 @@ export async function deleteGisLayerFeature(
     }
   );
   return data.project;
+}
+
+export async function queryGisLayerFeatures(
+  projectId: string,
+  layerId: string,
+  params: GisFeatureQueryParams = {}
+): Promise<GisFeatureQueryResult> {
+  const search = new URLSearchParams();
+  if (params.bbox) {
+    search.set('bbox', params.bbox.join(','));
+  }
+  if (params.geometryType) {
+    search.set('geometryType', params.geometryType);
+  }
+  if (params.propertyKey !== undefined && params.propertyKey !== '') {
+    search.set('propertyKey', params.propertyKey);
+  }
+  if (params.propertyValue !== undefined) {
+    search.set('propertyValue', params.propertyValue);
+  }
+  if (params.q !== undefined && params.q !== '') {
+    search.set('q', params.q);
+  }
+  if (params.limit !== undefined) {
+    search.set('limit', String(params.limit));
+  }
+  if (params.offset !== undefined) {
+    search.set('offset', String(params.offset));
+  }
+  const qs = search.toString();
+  const suffix = qs ? `?${qs}` : '';
+  return requestJson<GisFeatureQueryResult>(
+    `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}/features${suffix}`
+  );
+}
+
+export function getGisLayerExportFgbUrl(
+  projectId: string,
+  layerId: string
+): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}/export.fgb`;
 }

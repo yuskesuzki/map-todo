@@ -11,7 +11,7 @@ import {
   agentSetTodoLocation,
   agentUpdateKanbanColumns,
 } from './agentService.ts';
-import { getDefaultDataDir, getProject, isValidProjectId, listProjects } from './db.ts';
+import { getDefaultDataDir, getProjectAsync, isValidProjectId, listProjects } from './db.ts';
 import { geocodeJapaneseAddress, type GeocodeAddressFn } from './geocoder.ts';
 
 function jsonResult(data: unknown) {
@@ -76,7 +76,7 @@ export function createMcpServer(
       if (!isValidProjectId(projectId)) {
         return errorResult('プロジェクトが見つかりません');
       }
-      const project = getProject(dataDir, projectId);
+      const project = await getProjectAsync(dataDir, projectId);
       if (!project) {
         return errorResult('プロジェクトが見つかりません');
       }

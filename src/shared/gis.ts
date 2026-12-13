@@ -6,6 +6,7 @@ import type { MunicipalityProjection } from '../data/municipalities/loader.ts';
 import { resolveKanbanColumnId } from './kanban.ts';
 import type {
   AreaRecord,
+  GisBBox,
   GisFeature,
   GisGeometryType,
   GisLayer,
@@ -13,8 +14,83 @@ import type {
   TodoItem,
 } from './types.ts';
 
+export const EXTERNAL_GIS_STORAGE_THRESHOLD = 500;
+
 export type LonLat = [number, number];
 export type PointProjector = (lonLat: LonLat) => [number, number];
+
+function collectCoordsIntoBBox(
+  coords: unknown,
+  acc: { minLng: number; minLat: number; maxLng: number; maxLat: number; found: boolean }
+): void {
+  if (!Array.isArray(coords)) return;
+  if (
+    coords.length >= 2 &&
+    typeof coords[0] === 'number' &&
+    typeof coords[1] === 'number' &&
+    Number.isFinite(coords[0]) &&
+    Number.isFinite(coords[1])
+  ) {
+    const lng = coords[0];
+    const lat = coords[1];
+    if (!acc.found) {
+      acc.minLng = lng;
+      acc.maxLng = lng;
+      acc.minLat = lat;
+      acc.maxLat = lat;
+      acc.found = true;
+    } else {
+      if (lng < acc.minLng) acc.minLng = lng;
+      if (lng > acc.maxLng) acc.maxLng = lng;
+      if (lat < acc.minLat) acc.minLat = lat;
+      if (lat > acc.maxLat) acc.maxLat = lat;
+    }
+    return;
+  }
+  for (const item of coords) {
+    collectCoordsIntoBBox(item, acc);
+  }
+}
+
+export function computeGeometryBBox(
+  geometry: GisFeature['geometry']
+): GisBBox | null {
+  const acc = {
+    minLng: 0,
+    minLat: 0,
+    maxLng: 0,
+    maxLat: 0,
+    found: false,
+  };
+  collectCoordsIntoBBox(geometry.coordinates, acc);
+  return acc.found ? [acc.minLng, acc.minLat, acc.maxLng, acc.maxLat] : null;
+}
+
+export function computeFeaturesBBox(
+  features: readonly GisFeature[]
+): GisBBox | null {
+  let minLng = Infinity;
+  let minLat = Infinity;
+  let maxLng = -Infinity;
+  let maxLat = -Infinity;
+  let found = false;
+
+  for (const feature of features) {
+    const b = computeGeometryBBox(feature.geometry);
+    if (!b) continue;
+    found = true;
+    if (b[0] < minLng) minLng = b[0];
+    if (b[1] < minLat) minLat = b[1];
+    if (b[2] > maxLng) maxLng = b[2];
+    if (b[3] > maxLat) maxLat = b[3];
+  }
+
+  return found ? [minLng, minLat, maxLng, maxLat] : null;
+}
+
+export function bboxesIntersect(a: GisBBox, b: GisBBox): boolean {
+  return a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3];
+}
 
 const VALID_GEOMETRY_TYPES = new Set<GisGeometryType>([
   'Point',

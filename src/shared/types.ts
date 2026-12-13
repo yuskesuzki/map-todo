@@ -99,6 +99,10 @@ export type GisGeometryType =
   | 'Polygon'
   | 'MultiPolygon';
 
+export type GisStorageType = 'sqlite' | 'flatgeobuf';
+
+export type GisBBox = [number, number, number, number];
+
 export interface GisFeature {
   id: string;
   geometry: {
@@ -119,6 +123,9 @@ export interface GisLayer {
   todoSyncEnabled: boolean;
   completedColor: string;
   todoMatchProperty: string;
+  storageType: GisStorageType;
+  featureCount: number;
+  bbox: GisBBox | null;
   features: GisFeature[];
   createdAt: string;
 }
@@ -133,6 +140,7 @@ export interface CreateGisLayerInput {
   todoSyncEnabled?: boolean;
   completedColor?: string;
   todoMatchProperty?: string;
+  storageType?: GisStorageType;
   features: GisFeature[];
 }
 
@@ -146,6 +154,25 @@ export interface UpdateGisLayerInput {
   todoSyncEnabled?: boolean;
   completedColor?: string;
   todoMatchProperty?: string;
+  storageType?: GisStorageType;
+}
+
+export interface GisFeatureQueryParams {
+  bbox?: GisBBox;
+  geometryType?: GisGeometryType;
+  propertyKey?: string;
+  propertyValue?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface GisFeatureQueryResult {
+  layerId: string;
+  storageType: GisStorageType;
+  totalCount: number;
+  matchedCount: number;
+  features: GisFeature[];
 }
 
 export interface ProjectDetail extends ProjectSummary {

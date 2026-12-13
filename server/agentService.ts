@@ -23,6 +23,7 @@ import {
   createGisLayer,
   createProject,
   getProject,
+  getProjectAsync,
   moveKanbanTodo,
   updateProject,
   upsertAreaRecord,
@@ -288,7 +289,7 @@ export function agentPrepareAreaTodos(
   skippedCount: number;
   updatedAreas: Array<{ areaCode: string; areaName: string; totalTodos: number }>;
 }> {
-  const project = getProject(dataDir, projectId);
+  const project = getProject(dataDir, projectId, { includeGisFeatures: false });
   if (!project) {
     return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
   }
@@ -418,7 +419,7 @@ export function agentCompleteTodos(
   updatedTodoCount: number;
   updatedAreaCodes: string[];
 }> {
-  const project = getProject(dataDir, projectId);
+  const project = getProject(dataDir, projectId, { includeGisFeatures: false });
   if (!project) {
     return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
   }
@@ -651,7 +652,7 @@ export function agentGetRemainingTodos(
   remainingTodos: RemainingTodoEntry[];
   uncompletedTargetAreas: UncompletedTargetAreaEntry[];
 }> {
-  const project = getProject(dataDir, projectId);
+  const project = getProject(dataDir, projectId, { includeGisFeatures: false });
   if (!project) {
     return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
   }
@@ -801,7 +802,7 @@ export function agentMoveKanbanTodo(
   projectId: string,
   input: AgentMoveKanbanTodoInput
 ): AgentResult<{ project: ProjectDetail; movedTodoId: string; targetColumnId: string }> {
-  const project = getProject(dataDir, projectId);
+  const project = getProject(dataDir, projectId, { includeGisFeatures: false });
   if (!project) {
     return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
   }
@@ -909,7 +910,7 @@ export async function agentSetTodoLocation(
     geocoded: ServerGeocodeResult | null;
   }>
 > {
-  const project = getProject(dataDir, projectId);
+  const project = await getProjectAsync(dataDir, projectId);
   if (!project) {
     return { ok: false, status: 404, error: 'プロジェクトが見つかりません' };
   }
@@ -1051,7 +1052,7 @@ export async function agentSetTodoLocation(
   };
 
   if (targetLayer) {
-    const res = upsertGisLayerFeature(dataDir, projectId, targetLayer.id, feature);
+    const res = await upsertGisLayerFeature(dataDir, projectId, targetLayer.id, feature);
     if (res.status !== 'ok') {
       return { ok: false, status: 404, error: 'GISレイヤーの更新に失敗しました' };
     }
@@ -1067,7 +1068,7 @@ export async function agentSetTodoLocation(
   }
 
   const layerName = input.layerName?.trim() || 'ToDo位置情報';
-  const createRes = createGisLayer(dataDir, projectId, {
+  const createRes = await createGisLayer(dataDir, projectId, {
     name: layerName,
     color: input.layerColor ?? '#ef4444',
     opacity: 0.85,

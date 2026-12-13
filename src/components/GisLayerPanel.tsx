@@ -1,8 +1,11 @@
 import { useMemo, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
+  Database,
+  Download,
   Eye,
   EyeOff,
   FileUp,
+  HardDrive,
   Layers,
   ListTodo,
   Tag,
@@ -12,17 +15,19 @@ import {
 import {
   createGisLayer,
   deleteGisLayer,
+  getGisLayerExportFgbUrl,
   updateGisLayer,
 } from '../api/client.ts';
 import { getAreaUnitLabel } from '../shared/areas.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
 import {
   buildTodoIndexByTitle,
+  EXTERNAL_GIS_STORAGE_THRESHOLD,
   GIS_UNREGISTERED_COLOR,
   parseGeoJsonToFeatures,
   resolveGisFeatureTodoMatch,
 } from '../shared/gis.ts';
-import type { GisLayer, ProjectDetail } from '../shared/types.ts';
+import type { GisLayer, GisStorageType, ProjectDetail } from '../shared/types.ts';
 import { GisTodoGeneratorDialog } from './GisTodoGeneratorDialog.tsx';
 
 interface GisLayerPanelProps {
@@ -45,6 +50,7 @@ export function GisLayerPanel({
   const [layerName, setLayerName] = useState('');
   const [layerColor, setLayerColor] = useState('#ef4444');
   const [layerOpacity, setLayerOpacity] = useState(0.75);
+  const [storageMode, setStorageMode] = useState<'auto' | GisStorageType>('auto');
   const [pendingRawText, setPendingRawText] = useState<string | null>(null);
   const [pendingFileName, setPendingFileName] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -120,12 +126,14 @@ export function GisLayerPanel({
         visible: true,
         showLabels: false,
         labelProperty: parsedPreview.detectedLabelProperty,
+        ...(storageMode !== 'auto' ? { storageType: storageMode } : {}),
         features: parsedPreview.features,
       });
       onProjectUpdated(updated);
       setPendingRawText(null);
       setPendingFileName(null);
       setLayerName('');
+      setStorageMode('auto');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'レイヤーの追加に失敗しました');
     } finally {
@@ -343,7 +351,25 @@ export function GisLayerPanel({
                   </div>
                 </div>
 
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-600">
+                    <span>保存方式</span>
+                    <select
+                      value={storageMode}
+                      onChange={(e) =>
+                        setStorageMode(e.target.value as 'auto' | GisStorageType)
+                      }
+                      aria-label="保存方式"
+                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-slate-500 focus:outline-none"
+                    >
+                      <option value="auto">
+                        自動（{EXTERNAL_GIS_STORAGE_THRESHOLD}件以上で FlatGeobuf 外部ファイル）
+                      </option>
+                      <option value="sqlite">SQLite テーブル（個別編集向き）</option>
+                      <option value="flatgeobuf">FlatGeobuf 外部ファイル（大規模データ向き）</option>
+                    </select>
+                  </label>
+
                   <button
                     type="button"
                     disabled={submitting}
@@ -427,16 +453,68 @@ export function GisLayerPanel({
                           />
 
                           <div className="min-w-0">
-                            <div className="truncate text-xs font-bold text-slate-900">
-                              {layer.name}
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-xs font-bold text-slate-900">
+                                {layer.name}
+                              </span>
+                              <span
+                                className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  layer.storageType === 'flatgeobuf'
+                                    ? 'bg-indigo-50 text-indigo-700'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {layer.storageType === 'flatgeobuf' ? (
+                                  <>
+                                    <HardDrive className="h-2.5 w-2.5" />
+                                    FlatGeobuf
+                                  </>
+                                ) : (
+                                  <>
+                                    <Database className="h-2.5 w-2.5" />
+                                    SQLite
+                                  </>
+                                )}
+                              </span>
                             </div>
                             <div className="text-[11px] text-slate-400">
-                              地物 {layer.features.length} 件
+                              地物 {layer.featureCount ?? layer.features.length} 件
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleUpdateLayer(layer.id, {
+                                storageType:
+                                  layer.storageType === 'flatgeobuf'
+                                    ? 'sqlite'
+                                    : 'flatgeobuf',
+                              })
+                            }
+                            title={
+                              layer.storageType === 'flatgeobuf'
+                                ? 'SQLiteテーブルへ変換'
+                                : 'FlatGeobuf外部ファイルへ変換'
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            {layer.storageType === 'flatgeobuf'
+                              ? 'SQLiteへ変換'
+                              : 'FGBへ変換'}
+                          </button>
+                          <a
+                            href={getGisLayerExportFgbUrl(projectId, layer.id)}
+                            download={`${layer.id}.fgb`}
+                            title="FlatGeobuf (.fgb) 形式でダウンロード"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            <Download className="h-3 w-3" />
+                            .fgb
+                          </a>
                           <button
                             type="button"
                             disabled={busy}
