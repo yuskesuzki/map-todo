@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
+  Copy,
   FolderOpen,
   Globe,
   Map as MapIcon,
@@ -284,6 +285,14 @@ export function ProjectListPage() {
                             >
                               <FolderOpen className="h-3.5 w-3.5" />
                               白地図を開く
+                            </Link>
+                            <Link
+                              to={`/projects/new?template=${encodeURIComponent(project.id)}`}
+                              title="このプロジェクトのToDo・GISレイヤーを引き継いで新規作成"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                              引き継いで作成
                             </Link>
                             <button
                               type="button"

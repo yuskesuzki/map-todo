@@ -1,15 +1,16 @@
-import { useState, type FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ChevronDown,
   ChevronUp,
+  Copy,
   Globe,
   Map as MapIcon,
   SlidersHorizontal,
   Target,
 } from 'lucide-react';
-import { createProject } from '../api/client.ts';
+import { createProject, fetchProjects } from '../api/client.ts';
 import {
   AreaSettingsEditor,
   buildAreaSettingsPayload,
@@ -19,7 +20,7 @@ import {
 import { TargetAreaPicker } from '../components/TargetAreaPicker.tsx';
 import { getAreaUnitLabel, getTotalCountForMapType } from '../shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, PRESET_COLORS } from '../shared/colors.ts';
-import type { MapType } from '../shared/types.ts';
+import type { MapType, ProjectSummary } from '../shared/types.ts';
 
 const TARGET_PRESETS: Record<MapType, readonly number[]> = {
   japan: [10, 24, 47],
@@ -28,6 +29,13 @@ const TARGET_PRESETS: Record<MapType, readonly number[]> = {
 
 export function ProjectCreatePage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const initialTemplateId = searchParams.get('template') ?? '';
+
+  const [existingProjects, setExistingProjects] = useState<ProjectSummary[]>([]);
+  const [sourceProjectId, setSourceProjectId] = useState(initialTemplateId);
+  const [includeGisLayers, setIncludeGisLayers] = useState(true);
+
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [mapType, setMapType] = useState<MapType>('japan');
@@ -41,6 +49,43 @@ export function ProjectCreatePage() {
   const [showAreaSettings, setShowAreaSettings] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchProjects()
+      .then((list) => {
+        if (cancelled) return;
+        setExistingProjects(list);
+        if (initialTemplateId) {
+          const matched = list.find((p) => p.id === initialTemplateId);
+          if (matched) {
+            setMapType(matched.mapType);
+            setTargetCount(matched.targetCount);
+            setColor(matched.color);
+            setName((prev) => (prev.trim() ? prev : `${matched.name} のコピー`));
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore project list load error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialTemplateId]);
+
+  const handleSelectSourceProject = (nextSourceId: string) => {
+    setSourceProjectId(nextSourceId);
+    if (!nextSourceId) return;
+    const matched = existingProjects.find((p) => p.id === nextSourceId);
+    if (!matched) return;
+    setMapType(matched.mapType);
+    setTargetCount(matched.targetCount);
+    setColor(matched.color);
+    if (!name.trim() || existingProjects.some((p) => `${p.name} のコピー` === name.trim())) {
+      setName(`${matched.name} のコピー`);
+    }
+  };
 
   const totalCount = getTotalCountForMapType(mapType);
   const unitLabel = getAreaUnitLabel(mapType);
@@ -125,6 +170,12 @@ export function ProjectCreatePage() {
         targetCount: targetMode === 'areas' ? targetAreaCodes.length : targetCount,
         targetAreaCodes: targetMode === 'areas' ? targetAreaCodes : undefined,
         areaSettings,
+        ...(sourceProjectId
+          ? {
+              sourceProjectId,
+              includeGisLayers,
+            }
+          : {}),
       });
       navigate(`/projects/${project.id}`);
     } catch (err) {
@@ -170,6 +221,48 @@ export function ProjectCreatePage() {
               </div>
             )}
 
+            {/* Template source selection */}
+            {existingProjects.length > 0 && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <label
+                  htmlFor="project-template-source"
+                  className="mb-1.5 flex items-center gap-1.5 text-sm font-semibold text-slate-800"
+                >
+                  <Copy className="h-4 w-4 text-slate-600" />
+                  既存プロジェクトから引き継ぐ（任意）
+                </label>
+                <select
+                  id="project-template-source"
+                  value={sourceProjectId}
+                  onChange={(e) => handleSelectSourceProject(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 outline-none focus:border-slate-500 focus:ring-2 focus:ring-slate-900/10"
+                >
+                  <option value="">引き継がない（白紙から作成）</option>
+                  {existingProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}（{p.mapType === 'world' ? '世界地図' : '日本地図'}）
+                    </option>
+                  ))}
+                </select>
+                {sourceProjectId && (
+                  <div className="mt-2.5 space-y-2 text-xs text-slate-600">
+                    <p>
+                      選択したプロジェクトのToDo項目（すべて未完了にリセット）と目標エリアを引き継いで作成します。
+                    </p>
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={includeGisLayers}
+                        onChange={(e) => setIncludeGisLayers(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                      />
+                      GISレイヤー（地物データ）も引き継ぐ
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Map type selection */}
             <div>
               <span className="mb-2 block text-sm font-semibold text-slate-800">
@@ -178,8 +271,9 @@ export function ProjectCreatePage() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <button
                   type="button"
+                  disabled={Boolean(sourceProjectId)}
                   onClick={() => handleSelectMapType('japan')}
-                  className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all ${
+                  className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all disabled:cursor-not-allowed disabled:opacity-60 ${
                     mapType === 'japan'
                       ? 'border-slate-900 bg-slate-900/5 ring-2 ring-slate-900/15'
                       : 'border-slate-200 bg-white hover:border-slate-300'
@@ -204,8 +298,9 @@ export function ProjectCreatePage() {
 
                 <button
                   type="button"
+                  disabled={Boolean(sourceProjectId)}
                   onClick={() => handleSelectMapType('world')}
-                  className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all ${
+                  className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all disabled:cursor-not-allowed disabled:opacity-60 ${
                     mapType === 'world'
                       ? 'border-slate-900 bg-slate-900/5 ring-2 ring-slate-900/15'
                       : 'border-slate-200 bg-white hover:border-slate-300'

@@ -2730,4 +2730,87 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(report).toContain('- [東京都] 仕様確認待ち');
     expect(report).toContain('- [東京都] 環境構築');
   });
+
+  it('creates a new project from an existing project template with reset ToDos and remapped GIS layers', async () => {
+    const srcRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テンプレート元',
+        mapType: 'japan',
+        targetAreaCodes: ['13', '27'],
+      }),
+    });
+    expect(srcRes.status).toBe(201);
+    const srcProject = ((await srcRes.json()) as { project: ProjectDetail }).project;
+
+    // Add completed ToDo + GIS layer linked to that ToDo ID
+    await app.request(`/api/projects/${srcProject.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-14',
+        memo: '',
+        isTarget: true,
+        todos: [
+          { id: 'orig-todo-1', title: '東京タワー', completed: true, memo: 'メモ1' },
+        ],
+      }),
+    });
+    await app.request(`/api/projects/${srcProject.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '拠点レイヤー',
+        todoSyncEnabled: true,
+        features: [
+          {
+            id: 'f-tower',
+            geometry: { type: 'Point', coordinates: [139.7454, 35.6586] },
+            properties: { name: '東京タワー', todoId: 'orig-todo-1' },
+          },
+        ],
+      }),
+    });
+
+    // Clone into new project
+    const cloneRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '複製プロジェクト',
+        sourceProjectId: srcProject.id,
+        includeGisLayers: true,
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+    const cloned = ((await cloneRes.json()) as { project: ProjectDetail }).project;
+
+    expect(cloned.id).not.toBe(srcProject.id);
+    expect(cloned.name).toBe('複製プロジェクト');
+    expect(cloned.targetAreaCodes).toEqual(['13', '27']);
+    expect(cloned.records['13'].todos).toHaveLength(1);
+    const clonedTodo = cloned.records['13'].todos[0];
+    expect(clonedTodo.title).toBe('東京タワー');
+    expect(clonedTodo.memo).toBe('メモ1');
+    expect(clonedTodo.completed).toBe(false);
+    expect(clonedTodo.completedAt).toBeUndefined();
+    expect(clonedTodo.id).not.toBe('orig-todo-1');
+
+    // GIS layer cloned with todoId remapped to the new todo ID
+    expect(cloned.gisLayers).toHaveLength(1);
+    expect(cloned.gisLayers[0].features).toHaveLength(1);
+    expect(cloned.gisLayers[0].features[0].properties.todoId).toBe(clonedTodo.id);
+
+    // Unknown sourceProjectId -> 404
+    const badRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '存在しない元',
+        sourceProjectId: 'non-existent-id',
+      }),
+    });
+    expect(badRes.status).toBe(404);
+  });
 });

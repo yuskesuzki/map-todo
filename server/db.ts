@@ -1241,6 +1241,117 @@ export function createProject(dataDir: string, input: CreateProjectInput): Proje
   });
 }
 
+export type CreateProjectAsyncResult =
+  | { status: 'ok'; project: ProjectDetail }
+  | { status: 'source_not_found' };
+
+export async function createProjectAsync(
+  dataDir: string,
+  input: CreateProjectInput
+): Promise<CreateProjectAsyncResult> {
+  if (!input.sourceProjectId) {
+    return { status: 'ok', project: createProject(dataDir, input) };
+  }
+
+  const source = await getProjectAsync(dataDir, input.sourceProjectId);
+  if (!source) {
+    return { status: 'source_not_found' };
+  }
+
+  const mapType: MapType = input.mapType ?? source.mapType;
+  const oldToNewTodoId = new Map<string, string>();
+  const clonedAreaSettings: Record<string, AreaSettingInput> = {};
+
+  const targetCodesFromSource: string[] = [];
+  for (const [areaCode, record] of Object.entries(source.records)) {
+    if (record.isTarget) {
+      targetCodesFromSource.push(areaCode);
+    }
+    const hasTodos = record.todos.length > 0;
+    const hasMeta =
+      record.isTarget || Boolean(record.targetDate) || Boolean(record.color);
+    if (!hasTodos && !hasMeta) {
+      continue;
+    }
+    clonedAreaSettings[areaCode] = {
+      ...(record.color ? { color: record.color } : {}),
+      ...(record.isTarget ? { isTarget: true } : {}),
+      ...(record.targetDate ? { targetDate: record.targetDate } : {}),
+      todos: record.todos.map((t) => {
+        const newId = crypto.randomUUID();
+        oldToNewTodoId.set(t.id, newId);
+        return {
+          id: newId,
+          title: t.title,
+          memo: t.memo ?? '',
+        };
+      }),
+    };
+  }
+
+  const mergedAreaSettings: Record<string, AreaSettingInput> = {
+    ...clonedAreaSettings,
+    ...(input.areaSettings ?? {}),
+  };
+
+  const targetAreaCodes =
+    input.targetAreaCodes !== undefined
+      ? input.targetAreaCodes
+      : targetCodesFromSource.length > 0
+      ? targetCodesFromSource
+      : undefined;
+
+  const created = createProject(dataDir, {
+    name: input.name,
+    description: input.description,
+    color: input.color,
+    mapType,
+    targetCount: input.targetCount ?? source.targetCount,
+    targetAreaCodes,
+    areaSettings: mergedAreaSettings,
+    kanbanColumns: input.kanbanColumns,
+  });
+
+  if (input.includeGisLayers !== false && source.gisLayers.length > 0) {
+    for (const layer of source.gisLayers) {
+      if (layer.features.length === 0) continue;
+      const clonedFeatures: GisFeature[] = layer.features.map((feat) => {
+        const oldTodoId =
+          typeof feat.properties?.todoId === 'string'
+            ? feat.properties.todoId
+            : undefined;
+        const mappedTodoId = oldTodoId ? oldToNewTodoId.get(oldTodoId) : undefined;
+        return {
+          id: feat.id,
+          geometry: feat.geometry,
+          properties: mappedTodoId
+            ? { ...feat.properties, todoId: mappedTodoId }
+            : { ...feat.properties },
+        };
+      });
+      await createGisLayer(dataDir, created.id, {
+        name: layer.name,
+        color: layer.color,
+        opacity: layer.opacity,
+        visible: layer.visible,
+        showLabels: layer.showLabels,
+        labelProperty: layer.labelProperty,
+        todoSyncEnabled: layer.todoSyncEnabled,
+        completedColor: layer.completedColor,
+        todoMatchProperty: layer.todoMatchProperty,
+        storageType: layer.storageType,
+        features: clonedFeatures,
+      });
+    }
+    const hydrated = await getProjectAsync(dataDir, created.id);
+    if (hydrated) {
+      return { status: 'ok', project: hydrated };
+    }
+  }
+
+  return { status: 'ok', project: created };
+}
+
 export function updateProject(
   dataDir: string,
   projectId: string,

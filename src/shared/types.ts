@@ -205,6 +205,8 @@ export interface CreateProjectInput {
   targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
   kanbanColumns?: KanbanColumnInput[];
+  sourceProjectId?: string;
+  includeGisLayers?: boolean;
 }
 
 export interface UpdateProjectInput {
@@ -215,6 +217,8 @@ export interface UpdateProjectInput {
   targetAreaCodes?: string[];
   areaSettings?: Record<string, AreaSettingInput>;
   kanbanColumns?: KanbanColumnInput[];
+  sourceProjectId?: string;
+  includeGisLayers?: boolean;
 }
 
 export interface UpsertAreaTodoInput {

@@ -40,7 +40,7 @@ import {
 import { geocodeJapaneseAddress } from './geocoder.ts';
 import {
   createGisLayer,
-  createProject,
+  createProjectAsync,
   deleteAreaRecord,
   deleteGisLayer,
   deleteGisLayerFeature,
@@ -629,6 +629,8 @@ export function createApp(
       targetAreaCodes?: unknown;
       areaSettings?: unknown;
       kanbanColumns?: unknown;
+      sourceProjectId?: unknown;
+      includeGisLayers?: unknown;
     };
     try {
       body = await c.req.json();
@@ -644,16 +646,48 @@ export function createApp(
       return c.json({ error: 'プロジェクト名は100文字以内で入力してください' }, 400);
     }
 
-    let mapType: MapType = 'japan';
+    let sourceProjectId: string | undefined;
+    let sourceMapType: MapType | undefined;
+    if (body.sourceProjectId !== undefined && body.sourceProjectId !== '') {
+      if (
+        typeof body.sourceProjectId !== 'string' ||
+        !isValidProjectId(body.sourceProjectId)
+      ) {
+        return c.json({ error: '引き継ぎ元のプロジェクトが見つかりません' }, 404);
+      }
+      const sourceMeta = getProject(dataDir, body.sourceProjectId, {
+        includeGisFeatures: false,
+      });
+      if (!sourceMeta) {
+        return c.json({ error: '引き継ぎ元のプロジェクトが見つかりません' }, 404);
+      }
+      sourceProjectId = body.sourceProjectId;
+      sourceMapType = sourceMeta.mapType;
+    }
+
+    if (
+      body.includeGisLayers !== undefined &&
+      typeof body.includeGisLayers !== 'boolean'
+    ) {
+      return c.json({ error: 'GISレイヤー引き継ぎフラグの形式が不正です' }, 400);
+    }
+
+    let mapType: MapType = sourceMapType ?? 'japan';
     if (body.mapType !== undefined) {
       if (body.mapType !== 'japan' && body.mapType !== 'world') {
         return c.json({ error: '地図の種類が不正です' }, 400);
+      }
+      if (sourceMapType && body.mapType !== sourceMapType) {
+        return c.json(
+          { error: '引き継ぎ元プロジェクトと異なる地図の種類は指定できません' },
+          400
+        );
       }
       mapType = body.mapType;
     }
 
     const totalCount = getTotalCountForMapType(mapType);
-    let targetCount = totalCount;
+    let targetCount: number | undefined;
     if (body.targetCount !== undefined) {
       if (
         typeof body.targetCount !== 'number' ||
@@ -667,6 +701,8 @@ export function createApp(
         );
       }
       targetCount = body.targetCount;
+    } else if (!sourceProjectId) {
+      targetCount = totalCount;
     }
 
     let color = DEFAULT_PROJECT_COLOR;
@@ -694,7 +730,7 @@ export function createApp(
       return c.json({ error: parsedKanbanColumns.error }, 400);
     }
 
-    const project = createProject(dataDir, {
+    const result = await createProjectAsync(dataDir, {
       name,
       description,
       color,
@@ -703,8 +739,14 @@ export function createApp(
       targetAreaCodes: parsedTargetAreaCodes.targetAreaCodes,
       areaSettings: parsedAreaSettings.areaSettings,
       kanbanColumns: parsedKanbanColumns.kanbanColumns,
+      sourceProjectId,
+      includeGisLayers:
+        typeof body.includeGisLayers === 'boolean' ? body.includeGisLayers : undefined,
     });
-    return c.json({ project }, 201);
+    if (result.status === 'source_not_found') {
+      return c.json({ error: '引き継ぎ元のプロジェクトが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project }, 201);
   });
 
   app.get('/api/projects/:id', async (c) => {
