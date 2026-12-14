@@ -16,6 +16,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns3,
+  FileText,
   GripVertical,
   MapPin,
   MessageSquare,
@@ -34,6 +35,7 @@ import type {
   TodoItem,
   UserSnapshot,
 } from '../shared/types.ts';
+import { KanbanReportDialog } from './KanbanReportDialog.tsx';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
 import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
@@ -84,6 +86,7 @@ export function KanbanBoard({
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
+  const [reportOpen, setReportOpen] = useState(false);
 
   // 複数選択・ラバーバンド選択
   const [selectedTodoIds, setSelectedTodoIds] = useState<Set<string>>(new Set());
@@ -698,6 +701,14 @@ export function KanbanBoard({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => setReportOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            レポート出力
+          </button>
+          <button
+            type="button"
             onClick={onOpenColumnsDialog}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
           >
@@ -1234,6 +1245,12 @@ export function KanbanBoard({
         onClose={() => setEditingItem(null)}
         onSave={handleEditTodoSave}
         onDelete={handleEditTodoDelete}
+      />
+
+      <KanbanReportDialog
+        open={reportOpen}
+        project={project}
+        onClose={() => setReportOpen(false)}
       />
 
       {selectionRect && (

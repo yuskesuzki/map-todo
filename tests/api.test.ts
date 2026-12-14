@@ -35,6 +35,7 @@ import {
   buildMergedAreaSettingsForGisTodos,
   detectAreasForGisLayer,
 } from '../src/shared/gisTodo.ts';
+import { generateKanbanMarkdownReport } from '../src/shared/kanbanReport.ts';
 import type { GisFeature, MasterUser, ProjectDetail, ProjectSummary } from '../src/shared/types.ts';
 import { TOTAL_WORLD_COUNTRIES } from '../src/shared/worldCountries.ts';
 
@@ -144,6 +145,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         completed: true,
         memo: '駅周辺を調査',
         completedBy: null,
+        completedAt: expect.any(String),
         kanbanColumnId: 'done',
         kanbanOrder: 0,
       },
@@ -2655,5 +2657,77 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     } finally {
       legacyCheck.close();
     }
+  });
+
+  it('tracks completedAt on ToDo completion and generates Kanban Markdown progress report', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '週次レポートテスト',
+        mapType: 'japan',
+        kanbanColumns: [
+          { id: 'todo', name: '未着手', color: '#64748b', isDone: false },
+          { id: 'in_progress', name: '進行中', color: '#3b82f6', isDone: false },
+          { id: 'hold', name: '保留', color: '#f59e0b', isDone: false },
+          { id: 'done', name: '完了', color: '#10b981', isDone: true },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { project: ProjectDetail }).project;
+
+    // Add ToDos in Tokyo (13)
+    const putRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-14',
+        memo: '',
+        isTarget: true,
+        todos: [
+          { id: 'r1', title: '資料作成', completed: false, kanbanColumnId: 'todo' },
+          { id: 'r2', title: 'API実装', completed: false, kanbanColumnId: 'in_progress' },
+          { id: 'r3', title: '仕様確認待ち', completed: false, kanbanColumnId: 'hold' },
+          { id: 'r4', title: '環境構築', completed: true, kanbanColumnId: 'done' },
+        ],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const afterPut = ((await putRes.json()) as { project: ProjectDetail }).project;
+    const todos = afterPut.records['13'].todos;
+    expect(todos.find((t) => t.id === 'r4')?.completedAt).toBeTruthy();
+    expect(todos.find((t) => t.id === 'r1')?.completedAt).toBeUndefined();
+
+    // Move r1 to done -> completedAt set; move r4 back to todo -> completedAt cleared
+    await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todoId: 'r1', targetColumnId: 'done', targetIndex: 0 }),
+    });
+    const moveBackRes = await app.request(`/api/projects/${created.id}/kanban/move`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todoId: 'r4', targetColumnId: 'todo', targetIndex: 0 }),
+    });
+    expect(moveBackRes.status).toBe(200);
+    const afterMoves = ((await moveBackRes.json()) as { project: ProjectDetail }).project;
+    expect(afterMoves.records['13'].todos.find((t) => t.id === 'r1')?.completedAt).toBeTruthy();
+    expect(afterMoves.records['13'].todos.find((t) => t.id === 'r4')?.completedAt).toBeUndefined();
+
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const report = generateKanbanMarkdownReport(afterMoves, now);
+    expect(report).toContain(`# 週次レポートテスト タスク進捗レポート （${y}/${m}/${d}）`);
+    expect(report).toContain('- **完了 (Done) :** 1 件 (先週比 +1件）');
+    expect(report).toContain('- **進行中 (Doing) :** 1 件');
+    expect(report).toContain('- **未着手 (ToDo) :** 1 件');
+    expect(report).toContain('- **保留・その他 :** 1 件');
+    expect(report).toContain('- [東京都] 資料作成');
+    expect(report).toContain('- [東京都] API実装');
+    expect(report).toContain('- [東京都] 仕様確認待ち');
+    expect(report).toContain('- [東京都] 環境構築');
   });
 });

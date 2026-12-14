@@ -56,6 +56,7 @@ export interface TodoItem {
   completed: boolean;
   memo: string;
   completedBy?: UserSnapshot | null;
+  completedAt?: string | null;
   kanbanColumnId: string;
   kanbanOrder: number;
 }

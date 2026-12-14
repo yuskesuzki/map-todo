@@ -87,6 +87,7 @@ interface AreaTodoRow {
   completed_by_name: string | null;
   completed_by_icon: string | null;
   completed_by_color: string | null;
+  completed_at: string | null;
 }
 
 interface KanbanColumnRow {
@@ -247,6 +248,9 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!todoColNames.has('kanban_order')) {
     db.exec('ALTER TABLE area_todos ADD COLUMN kanban_order INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!todoColNames.has('completed_at')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN completed_at TEXT DEFAULT NULL;');
   }
 
   const colCountRow = db
@@ -580,7 +584,8 @@ function applyKanbanColumns(db: DatabaseSync, columns: KanbanColumnInput[]): voi
          completed_by_id = CASE WHEN ? = 0 THEN NULL ELSE completed_by_id END,
          completed_by_name = CASE WHEN ? = 0 THEN NULL ELSE completed_by_name END,
          completed_by_icon = CASE WHEN ? = 0 THEN NULL ELSE completed_by_icon END,
-         completed_by_color = CASE WHEN ? = 0 THEN NULL ELSE completed_by_color END
+         completed_by_color = CASE WHEN ? = 0 THEN NULL ELSE completed_by_color END,
+         completed_at = CASE WHEN ? = 0 THEN NULL ELSE completed_at END
      WHERE id = ?`
   );
 
@@ -597,6 +602,7 @@ function applyKanbanColumns(db: DatabaseSync, columns: KanbanColumnInput[]): voi
     updateTodo.run(
       nextCol.id,
       order,
+      nextCompleted,
       nextCompleted,
       nextCompleted,
       nextCompleted,
@@ -771,7 +777,7 @@ function readProjectDetailFromDb(
   const todoRows = db
     .prepare(
       `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-              completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at
        FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
@@ -800,6 +806,7 @@ function readProjectDetailFromDb(
         todo.completed_by_icon,
         todo.completed_by_color
       ),
+      ...(todo.completed_at ? { completedAt: todo.completed_at } : {}),
       kanbanColumnId,
       kanbanOrder: Number(todo.kanban_order ?? 0),
     });
@@ -1557,12 +1564,14 @@ export function upsertAreaRecord(
           const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
           const existingTodoRows = db
             .prepare(
-              'SELECT id, kanban_column_id, kanban_order FROM area_todos WHERE area_code = ?'
+              'SELECT id, kanban_column_id, kanban_order, completed, completed_at FROM area_todos WHERE area_code = ?'
             )
             .all(area.code) as Array<{
             id: string;
             kanban_column_id: string | null;
             kanban_order: number;
+            completed: number;
+            completed_at: string | null;
           }>;
           const existingTodoMap = new Map(existingTodoRows.map((r) => [r.id, r]));
           const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
@@ -1571,9 +1580,9 @@ export function upsertAreaRecord(
           const insertTodo = db.prepare(
             `INSERT INTO area_todos (
                id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-               completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
@@ -1612,6 +1621,9 @@ export function upsertAreaRecord(
                   todo.completedBy?.color
                 )
               : null;
+            const completedAt = completed
+              ? (existing?.completed ? existing.completed_at : null) ?? now
+              : null;
             insertTodo.run(
               todoId,
               area.code,
@@ -1624,7 +1636,8 @@ export function upsertAreaRecord(
               completedBy?.id ?? null,
               completedBy?.name ?? null,
               completedBy?.icon ?? null,
-              completedBy?.color ?? null
+              completedBy?.color ?? null,
+              completedAt
             );
           });
         }
@@ -2212,7 +2225,7 @@ export function moveKanbanTodo(
 
       const todoRow = db
         .prepare(
-          `SELECT id, kanban_column_id, completed,
+          `SELECT id, kanban_column_id, completed, completed_at,
                   completed_by_id, completed_by_name, completed_by_icon, completed_by_color
            FROM area_todos WHERE id = ?`
         )
@@ -2221,6 +2234,7 @@ export function moveKanbanTodo(
             id: string;
             kanban_column_id: string | null;
             completed: number;
+            completed_at: string | null;
             completed_by_id: string | null;
             completed_by_name: string | null;
             completed_by_icon: string | null;
@@ -2277,12 +2291,19 @@ export function moveKanbanTodo(
       }
 
       const now = new Date().toISOString();
+      const nextCompletedAt =
+        nextCompleted === 1
+          ? todoRow.completed
+            ? todoRow.completed_at ?? now
+            : now
+          : null;
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(
           `UPDATE area_todos
            SET kanban_column_id = ?, completed = ?,
-               completed_by_id = ?, completed_by_name = ?, completed_by_icon = ?, completed_by_color = ?
+               completed_by_id = ?, completed_by_name = ?, completed_by_icon = ?, completed_by_color = ?,
+               completed_at = ?
            WHERE id = ?`
         ).run(
           targetCol.id,
@@ -2291,6 +2312,7 @@ export function moveKanbanTodo(
           completedBy?.name ?? null,
           completedBy?.icon ?? null,
           completedBy?.color ?? null,
+          nextCompletedAt,
           input.todoId
         );
 
