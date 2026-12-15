@@ -253,6 +253,28 @@ export function parseSvgViewBox(viewBox: string): SvgBounds {
   return { minX: x, minY: y, maxX: x + w, maxY: y + h };
 }
 
+/**
+ * 基準の SVG viewBox 文字列に対して、zoom 倍率と SVG 座標単位の pan オフセットを適用した
+ * viewBox 文字列 ("vx vy vw vh") を返す。
+ */
+export function computeZoomedViewBox(
+  baseViewBox: string,
+  zoom: number,
+  pan: { x: number; y: number }
+): string {
+  const bounds = parseSvgViewBox(baseViewBox);
+  const baseWidth = bounds.maxX - bounds.minX;
+  const baseHeight = bounds.maxY - bounds.minY;
+  const safeZoom = Number.isFinite(zoom) && zoom > 1 ? zoom : 1;
+  const vw = baseWidth / safeZoom;
+  const vh = baseHeight / safeZoom;
+  const centerX = bounds.minX + baseWidth / 2 - pan.x;
+  const centerY = bounds.minY + baseHeight / 2 - pan.y;
+  const vx = centerX - vw / 2;
+  const vy = centerY - vh / 2;
+  return `${vx} ${vy} ${vw} ${vh}`;
+}
+
 function computeRingAreaAndCentroid(
   ring: readonly [number, number][]
 ): { area: number; cx: number; cy: number } {
@@ -525,6 +547,98 @@ export function computeVisibleLabelPointForSvgPaths(
   }
   const [ix, iy] = findInteriorScanlinePoint(bestClipped);
   return { x: ix, y: iy, visibleArea: bestArea };
+}
+
+/**
+ * SVG パス群を transform で変換した外接矩形が、bounds（+ 余白 margin）と交差するか判定する。
+ * 画面外の背景ポリゴンを DOM から除外するカリングに使用する。
+ */
+export function doesTransformedSvgPathsIntersectBounds(
+  paths: readonly string[],
+  transform: SvgAffineTransform,
+  bounds: SvgBounds,
+  margin = 180
+): boolean {
+  const minBoundX = bounds.minX - margin;
+  const minBoundY = bounds.minY - margin;
+  const maxBoundX = bounds.maxX + margin;
+  const maxBoundY = bounds.maxY + margin;
+
+  for (const d of paths) {
+    const rawRing = parseSvgPathOuterRing(d);
+    if (!rawRing) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [rx, ry] of rawRing) {
+      const tx = rx * transform.scale + transform.translateX;
+      const ty = ry * transform.scale + transform.translateY;
+      if (tx < minX) minX = tx;
+      if (ty < minY) minY = ty;
+      if (tx > maxX) maxX = tx;
+      if (ty > maxY) maxY = ty;
+    }
+    if (
+      maxX >= minBoundX &&
+      minX <= maxBoundX &&
+      maxY >= minBoundY &&
+      minY <= maxBoundY
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 親コンテナの CSS scale(zoom) 拡大時に SVG ユーザー単位の線幅・文字サイズへ掛ける倍率を返す。
+ * 見た目上の倍率は maxVisualScale を上限とし、zoom で割ることで頭打ちを実現する。
+ */
+export function computeZoomCappedScale(
+  zoom: number,
+  maxVisualScale: number
+): number {
+  const safeZoom = Number.isFinite(zoom) && zoom > 1 ? zoom : 1;
+  const safeCap =
+    Number.isFinite(maxVisualScale) && maxVisualScale >= 1 ? maxVisualScale : 1;
+  const visualScale = Math.min(safeCap, Math.sqrt(safeZoom));
+  return visualScale / safeZoom;
+}
+
+function computeZoomCappedSize(
+  baseSize: number,
+  zoom: number,
+  maxVisualScale: number
+): number {
+  if (!Number.isFinite(baseSize) || baseSize <= 0) {
+    return 0;
+  }
+  return baseSize * computeZoomCappedScale(zoom, maxVisualScale);
+}
+
+/**
+ * 親コンテナの CSS scale(zoom) 拡大時でもポリゴン枠線が際限なく太くならないよう、
+ * 見た目上の太さ上限を maxVisualScale 倍（既定 1.5 倍）に抑えた SVG strokeWidth を返す。
+ */
+export function computeZoomCappedStrokeWidth(
+  baseWidth: number,
+  zoom: number,
+  maxVisualScale = 1.5
+): number {
+  return computeZoomCappedSize(baseWidth, zoom, maxVisualScale);
+}
+
+/**
+ * 親コンテナの CSS scale(zoom) 拡大時でもラベル文字が際限なく大きくならないよう、
+ * 見た目上のサイズ上限を maxVisualScale 倍（既定 1.6 倍）に抑えた SVG fontSize を返す。
+ */
+export function computeZoomCappedFontSize(
+  baseFontSize: number,
+  zoom: number,
+  maxVisualScale = 1.6
+): number {
+  return computeZoomCappedSize(baseFontSize, zoom, maxVisualScale);
 }
 
 function normalizePosition(raw: unknown): LonLat | null {

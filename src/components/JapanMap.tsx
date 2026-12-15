@@ -6,7 +6,11 @@ import {
   getAreaFillIntensity,
   getContrastingTextColor,
 } from '../shared/colors.ts';
-import { filterOutTownBlockLayers, projectJapanPoint } from '../shared/gis.ts';
+import {
+  computeZoomedViewBox,
+  filterOutTownBlockLayers,
+  projectJapanPoint,
+} from '../shared/gis.ts';
 import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import {
   GisOverlayLayer,
@@ -54,7 +58,14 @@ export function JapanMap({
     endDrag,
     wrapClick,
     wrapHover,
-  } = useMapViewport({ minZoom: 1, maxZoom: 4, zoomStep: 0.4, wheelStep: 0.25 });
+  } = useMapViewport({
+    minZoom: 1,
+    maxZoom: 4,
+    zoomStep: 0.4,
+    wheelStep: 0.25,
+    viewBoxWidth: 1000,
+    viewBoxHeight: 1000,
+  });
 
   const visibleOverlayLayers = useMemo(
     () => filterOutTownBlockLayers(gisLayers),
@@ -121,14 +132,9 @@ export function JapanMap({
           onHoverArea(null, 0, 0);
         }}
       >
-        <div
-          className="flex h-full w-full items-center justify-center transition-transform duration-75 ease-out"
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          }}
-        >
+        <div className="flex h-full w-full items-center justify-center">
           <svg
-            viewBox="0 0 1000 1000"
+            viewBox={computeZoomedViewBox('0 0 1000 1000', zoom, pan)}
             className="h-full max-h-[680px] w-full max-w-[760px]"
             aria-label="日本全国47都道府県白地図"
           >
@@ -147,7 +153,8 @@ export function JapanMap({
               points="46,380 280,380 420,240"
               fill="none"
               stroke="#94a3b8"
-              strokeWidth="2.5"
+              strokeWidth={2.5}
+              vectorEffect="non-scaling-stroke"
               strokeDasharray="6 4"
               strokeLinejoin="round"
             />
@@ -212,6 +219,7 @@ export function JapanMap({
                           fill={hasColor ? blendedFill : '#ffffff'}
                           stroke={isHighlighted ? '#0f172a' : '#64748b'}
                           strokeWidth={isHighlighted ? 2 : 1.2}
+                          vectorEffect="non-scaling-stroke"
                         />
                         <text
                           x="95"
@@ -228,10 +236,18 @@ export function JapanMap({
                     )}
 
                     {pref.polygons.map((points, idx) => (
-                      <polygon key={`poly-${idx}`} points={points} />
+                      <polygon
+                        key={`poly-${idx}`}
+                        points={points}
+                        vectorEffect="non-scaling-stroke"
+                      />
                     ))}
                     {pref.paths.map((d, idx) => (
-                      <path key={`path-${idx}`} d={d} />
+                      <path
+                        key={`path-${idx}`}
+                        d={d}
+                        vectorEffect="non-scaling-stroke"
+                      />
                     ))}
                   </g>
                 );

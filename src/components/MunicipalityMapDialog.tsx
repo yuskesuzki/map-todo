@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { memo, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -21,6 +21,7 @@ import {
 import {
   JAPAN_MAP_MAINLAND_PROJECTION,
   JAPAN_MAP_PREFECTURES,
+  type PrefectureMapShape,
 } from '../data/japanMapData.ts';
 import {
   loadPrefectureMunicipalityMap,
@@ -36,6 +37,9 @@ import {
   computeGeometryBBox,
   computeMercatorToMercatorTransform,
   computeVisibleLabelPointForSvgPaths,
+  computeZoomCappedScale,
+  computeZoomedViewBox,
+  doesTransformedSvgPathsIntersectBounds,
   filterOutTownBlockLayers,
   findTownBlockLayersForMunicipality,
   parseSvgViewBox,
@@ -43,6 +47,7 @@ import {
   projectMunicipalityPoint,
   resolveKanbanColorForMatchedTodos,
   shouldShowGisFeatureForKanbanFilter,
+  type SvgAffineTransform,
 } from '../shared/gis.ts';
 import { PREFECTURE_BY_CODE } from '../shared/prefectures.ts';
 import {
@@ -156,13 +161,22 @@ export function MunicipalityMapDialog({
     handlePointerMove,
     endDrag,
     wrapClick,
-  } = useMapViewport({ minZoom: 1, maxZoom: 24, zoomStep: 0.7, wheelStep: 0.35 });
+  } = useMapViewport({
+    minZoom: 1,
+    maxZoom: 24,
+    zoomStep: 0.7,
+    wheelStep: 0.35,
+    viewBoxWidth: 800,
+    viewBoxHeight: 600,
+  });
 
   const townViewport = useMapViewport({
     minZoom: 1,
     maxZoom: 24,
     zoomStep: 0.7,
     wheelStep: 0.35,
+    viewBoxWidth: 800,
+    viewBoxHeight: 560,
   });
 
   useEffect(() => {
@@ -385,29 +399,17 @@ export function MunicipalityMapDialog({
     );
   }, [townProjection, activeView]);
 
-  const surroundingPrefLabels = useMemo(() => {
+  const visibleSurroundingPrefShapes = useMemo(() => {
     if (!activeView || !prefBgTransform || surroundingPrefShapes.length === 0) {
       return [];
     }
     const bounds = parseSvgViewBox(activeView.viewBox);
-    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
-    for (const pref of surroundingPrefShapes) {
-      const name = PREFECTURE_BY_CODE[pref.code]?.name;
-      if (!name) continue;
-      const placement = computeVisibleLabelPointForSvgPaths(
-        pref.paths,
-        prefBgTransform,
-        bounds,
-        { edgeMargin: 32, minVisibleArea: 1200 }
-      );
-      if (placement) {
-        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
-      }
-    }
-    return items;
+    return surroundingPrefShapes.filter((pref) =>
+      doesTransformedSvgPathsIntersectBounds(pref.paths, prefBgTransform, bounds, 220)
+    );
   }, [activeView, prefBgTransform, surroundingPrefShapes]);
 
-  const townSurroundingPrefLabels = useMemo(() => {
+  const townVisibleSurroundingPrefShapes = useMemo(() => {
     if (
       !townProjection ||
       !townPrefBgTransform ||
@@ -421,24 +423,17 @@ export function MunicipalityMapDialog({
       maxX: townProjection.width,
       maxY: townProjection.height,
     };
-    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
-    for (const pref of surroundingPrefShapes) {
-      const name = PREFECTURE_BY_CODE[pref.code]?.name;
-      if (!name) continue;
-      const placement = computeVisibleLabelPointForSvgPaths(
+    return surroundingPrefShapes.filter((pref) =>
+      doesTransformedSvgPathsIntersectBounds(
         pref.paths,
         townPrefBgTransform,
         bounds,
-        { edgeMargin: 32, minVisibleArea: 2000 }
-      );
-      if (placement) {
-        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
-      }
-    }
-    return items;
+        260
+      )
+    );
   }, [townProjection, townPrefBgTransform, surroundingPrefShapes]);
 
-  const townSurroundingMuniLabels = useMemo(() => {
+  const townVisibleSurroundingMunis = useMemo(() => {
     if (
       !townProjection ||
       !townMuniBgTransform ||
@@ -453,9 +448,104 @@ export function MunicipalityMapDialog({
       maxX: townProjection.width,
       maxY: townProjection.height,
     };
+    return activeView.municipalities.filter(
+      (m) =>
+        m.code !== townViewMuni.code &&
+        doesTransformedSvgPathsIntersectBounds(
+          m.paths,
+          townMuniBgTransform,
+          bounds,
+          260
+        )
+    );
+  }, [townProjection, townMuniBgTransform, activeView, townViewMuni]);
+
+  const townProjectedFeatures = useMemo(() => {
+    if (!townProjection) return [];
+    return townFeatures
+      .map((feat) => ({
+        feat,
+        svgGeom: projectFeatureToSvg(feat, townProjection.projector),
+      }))
+      .filter(
+        (item): item is { feat: GisFeature; svgGeom: NonNullable<ReturnType<typeof projectFeatureToSvg>> } =>
+          item.svgGeom !== null
+      );
+  }, [townFeatures, townProjection]);
+
+  const surroundingPrefLabels = useMemo(() => {
+    if (
+      !activeView ||
+      !prefBgTransform ||
+      visibleSurroundingPrefShapes.length === 0
+    ) {
+      return [];
+    }
+    const bounds = parseSvgViewBox(activeView.viewBox);
+    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
+    for (const pref of visibleSurroundingPrefShapes) {
+      const name = PREFECTURE_BY_CODE[pref.code]?.name;
+      if (!name) continue;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        pref.paths,
+        prefBgTransform,
+        bounds,
+        { edgeMargin: 32, minVisibleArea: 1200 }
+      );
+      if (placement) {
+        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
+      }
+    }
+    return items;
+  }, [activeView, prefBgTransform, visibleSurroundingPrefShapes]);
+
+  const townSurroundingPrefLabels = useMemo(() => {
+    if (
+      !townProjection ||
+      !townPrefBgTransform ||
+      townVisibleSurroundingPrefShapes.length === 0
+    ) {
+      return [];
+    }
+    const bounds = {
+      minX: 0,
+      minY: 0,
+      maxX: townProjection.width,
+      maxY: townProjection.height,
+    };
+    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
+    for (const pref of townVisibleSurroundingPrefShapes) {
+      const name = PREFECTURE_BY_CODE[pref.code]?.name;
+      if (!name) continue;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        pref.paths,
+        townPrefBgTransform,
+        bounds,
+        { edgeMargin: 32, minVisibleArea: 2000 }
+      );
+      if (placement) {
+        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
+      }
+    }
+    return items;
+  }, [townProjection, townPrefBgTransform, townVisibleSurroundingPrefShapes]);
+
+  const townSurroundingMuniLabels = useMemo(() => {
+    if (
+      !townProjection ||
+      !townMuniBgTransform ||
+      townVisibleSurroundingMunis.length === 0
+    ) {
+      return [];
+    }
+    const bounds = {
+      minX: 0,
+      minY: 0,
+      maxX: townProjection.width,
+      maxY: townProjection.height,
+    };
     const items: Array<{ code: string; name: string; x: number; y: number }> = [];
-    for (const muni of activeView.municipalities) {
-      if (muni.code === townViewMuni.code) continue;
+    for (const muni of townVisibleSurroundingMunis) {
       const preferredX =
         muni.labelX * townMuniBgTransform.scale +
         townMuniBgTransform.translateX;
@@ -482,7 +572,7 @@ export function MunicipalityMapDialog({
       }
     }
     return items;
-  }, [townProjection, townMuniBgTransform, activeView, townViewMuni]);
+  }, [townProjection, townMuniBgTransform, townVisibleSurroundingMunis]);
 
   const townOverlayGisLayers = useMemo(() => {
     if (!townProjection) return [];
@@ -1030,89 +1120,42 @@ export function MunicipalityMapDialog({
                       setTooltipPos(null);
                     }}
                   >
-                    <div
-                      className="flex h-full w-full items-center justify-center"
-                      style={{
-                        transform: `translate(${townViewport.pan.x}px, ${townViewport.pan.y}px) scale(${townViewport.zoom})`,
-                        transformOrigin: 'center center',
-                        transition: townViewport.isDragging
-                          ? 'none'
-                          : 'transform 120ms ease-out',
-                      }}
-                    >
+                    <div className="flex h-full w-full items-center justify-center">
                       <svg
-                        viewBox={townProjection.viewBox}
-                        className="h-full max-h-full w-full max-w-full select-none"
-                      >
-                        {townPrefBgTransform && surroundingPrefShapes.length > 0 && (
-                          <g
-                            aria-hidden="true"
-                            className="pointer-events-none"
-                            transform={`translate(${townPrefBgTransform.translateX}, ${townPrefBgTransform.translateY}) scale(${townPrefBgTransform.scale})`}
-                          >
-                            {surroundingPrefShapes.flatMap((pref) =>
-                              pref.paths.map((d, idx) => (
-                                <path
-                                  key={`town-bg-pref-${pref.code}-${idx}`}
-                                  d={d}
-                                  fill="#e2e8f0"
-                                  fillOpacity={0.5}
-                                  stroke="#cbd5e1"
-                                  strokeWidth={0.7}
-                                  vectorEffect="non-scaling-stroke"
-                                />
-                              ))
-                            )}
-                          </g>
+                        viewBox={computeZoomedViewBox(
+                          townProjection.viewBox,
+                          townViewport.zoom,
+                          townViewport.pan
                         )}
+                        className="h-full max-h-full w-full max-w-full select-none"
+                        style={
+                          {
+                            '--map-font-scale': computeZoomCappedScale(
+                              townViewport.zoom,
+                              1.6
+                            ),
+                          } as CSSProperties
+                        }
+                      >
+                        {townPrefBgTransform &&
+                          townVisibleSurroundingPrefShapes.length > 0 && (
+                            <SurroundingPrefBackground
+                              shapes={townVisibleSurroundingPrefShapes}
+                              transform={townPrefBgTransform}
+                              fillOpacity={0.5}
+                              keyPrefix="town-bg-pref"
+                            />
+                          )}
 
                         {townMuniBgTransform && activeView && (
-                          <g
-                            aria-hidden="true"
-                            className="pointer-events-none"
-                            transform={`translate(${townMuniBgTransform.translateX}, ${townMuniBgTransform.translateY}) scale(${townMuniBgTransform.scale})`}
-                          >
-                            {activeView.neutralPaths.map((d, idx) => (
-                              <path
-                                key={`town-bg-neutral-${idx}`}
-                                d={d}
-                                fill="#e2e8f0"
-                                fillOpacity={0.55}
-                                stroke="#cbd5e1"
-                                strokeWidth={0.6}
-                                vectorEffect="non-scaling-stroke"
-                              />
-                            ))}
-                            {activeView.municipalities
-                              .filter((m) => m.code !== townViewMuni.code)
-                              .map((m) => (
-                                <g
-                                  key={`town-bg-muni-${m.code}`}
-                                  fill="#e2e8f0"
-                                  fillOpacity={0.6}
-                                  stroke="#94a3b8"
-                                  strokeWidth={0.8}
-                                  strokeLinejoin="round"
-                                >
-                                  {m.paths.map((d, idx) => (
-                                    <path
-                                      key={`town-bg-muni-${m.code}-${idx}`}
-                                      d={d}
-                                      fillRule="evenodd"
-                                      vectorEffect="non-scaling-stroke"
-                                    />
-                                  ))}
-                                </g>
-                              ))}
-                          </g>
+                          <TownMuniBackground
+                            neutralPaths={activeView.neutralPaths}
+                            municipalities={townVisibleSurroundingMunis}
+                            transform={townMuniBgTransform}
+                          />
                         )}
 
-                        {townFeatures.map((feat) => {
-                          const svgGeom = projectFeatureToSvg(
-                            feat,
-                            townProjection.projector
-                          );
-                          if (!svgGeom) return null;
+                        {townProjectedFeatures.map(({ feat, svgGeom }) => {
                           const matchedTodo = findTownTodo(
                             feat,
                             townViewMuni.name
@@ -1202,68 +1245,32 @@ export function MunicipalityMapDialog({
                           );
                         })}
 
-                        {showTownLabels &&
-                          townSurroundingPrefLabels.map((lbl) => {
-                            const fontSize =
-                              11.5 / Math.sqrt(Math.max(1, townViewport.zoom));
-                            return (
-                              <text
-                                key={`town-bg-pref-label-${lbl.code}`}
-                                x={lbl.x}
-                                y={lbl.y}
-                                textAnchor="middle"
-                                dominantBaseline="central"
-                                fontSize={fontSize}
-                                fontWeight={700}
-                                fill="#475569"
-                                fillOpacity={0.85}
-                                stroke="#ffffff"
-                                strokeWidth={fontSize * 0.28}
-                                strokeLinejoin="round"
-                                paintOrder="stroke"
-                                className="pointer-events-none select-none"
-                              >
-                                {lbl.name}
-                              </text>
-                            );
-                          })}
+                        {showTownLabels && (
+                          <SurroundingLabelLayer
+                            labels={townSurroundingPrefLabels}
+                            baseFontSize={11.5}
+                            fontWeight={700}
+                            fill="#475569"
+                            fillOpacity={0.85}
+                            keyPrefix="town-bg-pref-label"
+                          />
+                        )}
+
+                        {showTownLabels && (
+                          <SurroundingLabelLayer
+                            labels={townSurroundingMuniLabels}
+                            baseFontSize={10}
+                            fontWeight={600}
+                            fill="#64748b"
+                            keyPrefix="town-bg-muni-label"
+                          />
+                        )}
 
                         {showTownLabels &&
-                          townSurroundingMuniLabels.map((lbl) => {
-                            const fontSize =
-                              10 / Math.sqrt(Math.max(1, townViewport.zoom));
-                            return (
-                              <text
-                                key={`town-bg-muni-label-${lbl.code}`}
-                                x={lbl.x}
-                                y={lbl.y}
-                                textAnchor="middle"
-                                dominantBaseline="central"
-                                fontSize={fontSize}
-                                fontWeight={600}
-                                fill="#64748b"
-                                stroke="#ffffff"
-                                strokeWidth={fontSize * 0.28}
-                                strokeLinejoin="round"
-                                paintOrder="stroke"
-                                className="pointer-events-none select-none"
-                              >
-                                {lbl.name}
-                              </text>
-                            );
-                          })}
-
-                        {showTownLabels &&
-                          townFeatures.map((feat) => {
-                            const svgGeom = projectFeatureToSvg(
-                              feat,
-                              townProjection.projector
-                            );
+                          townProjectedFeatures.map(({ feat, svgGeom }) => {
                             const label = String(feat.properties?.name ?? '').trim();
                             if (!svgGeom.labelPoint || !label) return null;
                             const [lx, ly] = svgGeom.labelPoint;
-                            const fontSize =
-                              8.5 / Math.sqrt(Math.max(1, townViewport.zoom));
                             return (
                               <text
                                 key={`town-label-${feat.id}`}
@@ -1271,14 +1278,17 @@ export function MunicipalityMapDialog({
                                 y={ly}
                                 textAnchor="middle"
                                 dominantBaseline="central"
-                                fontSize={fontSize}
+                                fontSize={8.5}
                                 fontWeight={600}
                                 fill="#0f172a"
                                 stroke="#ffffff"
-                                strokeWidth={fontSize * 0.28}
                                 strokeLinejoin="round"
                                 paintOrder="stroke"
                                 className="pointer-events-none select-none"
+                                style={{
+                                  fontSize: 'calc(8.5px * var(--map-font-scale, 1))',
+                                  strokeWidth: 'calc(2.38px * var(--map-font-scale, 1))',
+                                }}
                               >
                                 {label}
                               </text>
@@ -1514,38 +1524,26 @@ export function MunicipalityMapDialog({
                 setTooltipPos(null);
               }}
             >
-              <div
-                className="flex h-full w-full items-center justify-center transition-transform duration-75 ease-out"
-                style={{
-                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                }}
-              >
+              <div className="flex h-full w-full items-center justify-center">
                 <svg
-                  viewBox={activeView.viewBox}
+                  viewBox={computeZoomedViewBox(activeView.viewBox, zoom, pan)}
                   className="h-full w-full"
                   aria-label={`${area.name} 市区町村ポリゴンマップ`}
+                  style={
+                    {
+                      '--map-font-scale': computeZoomCappedScale(zoom, 1.6),
+                    } as CSSProperties
+                  }
                 >
-                  {prefBgTransform && surroundingPrefShapes.length > 0 && (
-                    <g
-                      aria-hidden="true"
-                      className="pointer-events-none"
-                      transform={`translate(${prefBgTransform.translateX}, ${prefBgTransform.translateY}) scale(${prefBgTransform.scale})`}
-                    >
-                      {surroundingPrefShapes.flatMap((pref) =>
-                        pref.paths.map((d, idx) => (
-                          <path
-                            key={`bg-pref-${pref.code}-${idx}`}
-                            d={d}
-                            fill="#e2e8f0"
-                            fillOpacity={0.65}
-                            stroke="#cbd5e1"
-                            strokeWidth={0.7}
-                            vectorEffect="non-scaling-stroke"
-                          />
-                        ))
-                      )}
-                    </g>
-                  )}
+                  {prefBgTransform &&
+                    visibleSurroundingPrefShapes.length > 0 && (
+                      <SurroundingPrefBackground
+                        shapes={visibleSurroundingPrefShapes}
+                        transform={prefBgTransform}
+                        fillOpacity={0.65}
+                        keyPrefix="bg-pref"
+                      />
+                    )}
 
                   {activeView.neutralPaths.map((d, idx) => (
                     <path
@@ -1581,7 +1579,7 @@ export function MunicipalityMapDialog({
                       ? '#334155'
                       : '#94a3b8';
 
-                    const strokeWidth = isHovered
+                    const baseStrokeWidth = isHovered
                       ? 1.8
                       : hasTownLayers
                       ? 1.4
@@ -1596,7 +1594,7 @@ export function MunicipalityMapDialog({
                         fill={fill}
                         fillOpacity={isDone && isHovered ? 0.84 : 1}
                         stroke={stroke}
-                        strokeWidth={strokeWidth}
+                        strokeWidth={baseStrokeWidth}
                         strokeLinejoin="round"
                         className="cursor-pointer transition-colors"
                         onClick={() => wrapClick(handleClickMunicipalityCode, muni.code)}
@@ -1625,29 +1623,15 @@ export function MunicipalityMapDialog({
                     );
                   })}
 
-                  {showLabels &&
-                    surroundingPrefLabels.map((lbl) => {
-                      const fontSize = Math.max(3, 12 / Math.pow(zoom, 0.7));
-                      return (
-                        <text
-                          key={`bg-pref-label-${lbl.code}`}
-                          x={lbl.x}
-                          y={lbl.y}
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fontSize={fontSize}
-                          fontWeight={600}
-                          fill="#64748b"
-                          stroke="#ffffff"
-                          strokeWidth={fontSize * 0.28}
-                          strokeLinejoin="round"
-                          paintOrder="stroke"
-                          className="pointer-events-none select-none"
-                        >
-                          {lbl.name}
-                        </text>
-                      );
-                    })}
+                  {showLabels && (
+                    <SurroundingLabelLayer
+                      labels={surroundingPrefLabels}
+                      baseFontSize={12}
+                      fontWeight={600}
+                      fill="#64748b"
+                      keyPrefix="bg-pref-label"
+                    />
+                  )}
 
                   {showLabels &&
                     activeView.municipalities.map((muni) => {
@@ -1661,8 +1645,6 @@ export function MunicipalityMapDialog({
                         : '#475569';
                       const haloColor =
                         isDone && textColor === '#ffffff' ? '#0f172a' : '#ffffff';
-                      const fontSize = Math.max(2.2, 9 / Math.pow(zoom, 0.7));
-                      const haloWidth = fontSize * 0.28;
 
                       return (
                         <text
@@ -1671,14 +1653,17 @@ export function MunicipalityMapDialog({
                           y={muni.labelY}
                           textAnchor="middle"
                           dominantBaseline="central"
-                          fontSize={fontSize}
+                          fontSize={9}
                           fontWeight={isRegistered ? 700 : 500}
                           fill={textColor}
                           stroke={haloColor}
-                          strokeWidth={haloWidth}
                           strokeLinejoin="round"
                           paintOrder="stroke"
                           className="pointer-events-none select-none"
+                          style={{
+                            fontSize: 'calc(9px * var(--map-font-scale, 1))',
+                            strokeWidth: 'calc(2.52px * var(--map-font-scale, 1))',
+                          }}
                         >
                           {muni.name}
                         </text>
@@ -2087,3 +2072,131 @@ export function MunicipalityMapDialog({
     </div>
   );
 }
+
+const SurroundingPrefBackground = memo(function SurroundingPrefBackground({
+  shapes,
+  transform,
+  fillOpacity,
+  keyPrefix,
+}: {
+  shapes: readonly PrefectureMapShape[];
+  transform: SvgAffineTransform;
+  fillOpacity: number;
+  keyPrefix: string;
+}) {
+  return (
+    <g
+      aria-hidden="true"
+      className="pointer-events-none"
+      transform={`translate(${transform.translateX}, ${transform.translateY}) scale(${transform.scale})`}
+    >
+      {shapes.flatMap((pref) =>
+        pref.paths.map((d, idx) => (
+          <path
+            key={`${keyPrefix}-${pref.code}-${idx}`}
+            d={d}
+            fill="#e2e8f0"
+            fillOpacity={fillOpacity}
+            stroke="#cbd5e1"
+            strokeWidth={0.7}
+            vectorEffect="non-scaling-stroke"
+          />
+        ))
+      )}
+    </g>
+  );
+});
+
+const TownMuniBackground = memo(function TownMuniBackground({
+  neutralPaths,
+  municipalities,
+  transform,
+}: {
+  neutralPaths: readonly string[];
+  municipalities: readonly MunicipalityPolygon[];
+  transform: SvgAffineTransform;
+}) {
+  return (
+    <g
+      aria-hidden="true"
+      className="pointer-events-none"
+      transform={`translate(${transform.translateX}, ${transform.translateY}) scale(${transform.scale})`}
+    >
+      {neutralPaths.map((d, idx) => (
+        <path
+          key={`town-bg-neutral-${idx}`}
+          d={d}
+          fill="#e2e8f0"
+          fillOpacity={0.55}
+          stroke="#cbd5e1"
+          strokeWidth={0.6}
+          vectorEffect="non-scaling-stroke"
+        />
+      ))}
+      {municipalities.map((m) => (
+        <g
+          key={`town-bg-muni-${m.code}`}
+          fill="#e2e8f0"
+          fillOpacity={0.6}
+          stroke="#94a3b8"
+          strokeWidth={0.8}
+          strokeLinejoin="round"
+        >
+          {m.paths.map((d, idx) => (
+            <path
+              key={`town-bg-muni-${m.code}-${idx}`}
+              d={d}
+              fillRule="evenodd"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+        </g>
+      ))}
+    </g>
+  );
+});
+
+const SurroundingLabelLayer = memo(function SurroundingLabelLayer({
+  labels,
+  baseFontSize,
+  fontWeight,
+  fill,
+  fillOpacity,
+  keyPrefix,
+}: {
+  labels: ReadonlyArray<{ code: string | number; name: string; x: number; y: number }>;
+  baseFontSize: number;
+  fontWeight: number;
+  fill: string;
+  fillOpacity?: number;
+  keyPrefix: string;
+}) {
+  const haloWidth = (baseFontSize * 0.28).toFixed(3);
+  return (
+    <>
+      {labels.map((lbl) => (
+        <text
+          key={`${keyPrefix}-${lbl.code}`}
+          x={lbl.x}
+          y={lbl.y}
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontSize={baseFontSize}
+          fontWeight={fontWeight}
+          fill={fill}
+          fillOpacity={fillOpacity}
+          stroke="#ffffff"
+          strokeLinejoin="round"
+          paintOrder="stroke"
+          className="pointer-events-none select-none"
+          style={{
+            fontSize: `calc(${baseFontSize}px * var(--map-font-scale, 1))`,
+            strokeWidth: `calc(${haloWidth}px * var(--map-font-scale, 1))`,
+          }}
+        >
+          {lbl.name}
+        </text>
+      ))}
+    </>
+  );
+});

@@ -4,7 +4,10 @@ import {
   WORLD_MAP_NEUTRAL_PATHS,
 } from '../data/worldMapData.ts';
 import { blendHexWithWhite, getAreaFillIntensity } from '../shared/colors.ts';
-import { projectWorldPoint } from '../shared/gis.ts';
+import {
+  computeZoomedViewBox,
+  projectWorldPoint,
+} from '../shared/gis.ts';
 import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import {
   GisOverlayLayer,
@@ -52,7 +55,14 @@ export function WorldMap({
     endDrag,
     wrapClick,
     wrapHover,
-  } = useMapViewport({ minZoom: 1, maxZoom: 10, zoomStep: 0.6, wheelStep: 0.35 });
+  } = useMapViewport({
+    minZoom: 1,
+    maxZoom: 10,
+    zoomStep: 0.6,
+    wheelStep: 0.35,
+    viewBoxWidth: 1200,
+    viewBoxHeight: 600,
+  });
 
   const microHitRadius = 6 / Math.sqrt(zoom);
   const microDotRadius = 2.8 / Math.sqrt(zoom);
@@ -117,14 +127,9 @@ export function WorldMap({
           onHoverArea(null, 0, 0);
         }}
       >
-        <div
-          className="flex h-full w-full items-center justify-center transition-transform duration-75 ease-out"
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          }}
-        >
+        <div className="flex h-full w-full items-center justify-center">
           <svg
-            viewBox="0 0 1200 600"
+            viewBox={computeZoomedViewBox('0 0 1200 600', zoom, pan)}
             className="h-full max-h-[680px] w-full"
             aria-label="世界白地図"
           >
@@ -137,7 +142,7 @@ export function WorldMap({
               fill="#e0f2fe"
               fillOpacity="0.45"
               stroke="#cbd5e1"
-              strokeWidth="1"
+              strokeWidth={1}
               vectorEffect="non-scaling-stroke"
             />
 

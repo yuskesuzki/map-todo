@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type MouseEvent,
@@ -12,6 +13,8 @@ interface ViewportOptions {
   maxZoom?: number;
   zoomStep?: number;
   wheelStep?: number;
+  viewBoxWidth?: number;
+  viewBoxHeight?: number;
 }
 
 const DRAG_THRESHOLD_PX = 6;
@@ -21,10 +24,22 @@ export function useMapViewport({
   maxZoom = 4,
   zoomStep = 0.4,
   wheelStep = 0.25,
+  viewBoxWidth = 800,
+  viewBoxHeight = 600,
 }: ViewportOptions = {}) {
   const [zoom, setZoom] = useState(minZoom);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [isWheelZooming, setIsWheelZooming] = useState(false);
+  const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (wheelTimerRef.current !== null) {
+        clearTimeout(wheelTimerRef.current);
+      }
+    };
+  }, []);
 
   const dragRef = useRef<{
     active: boolean;
@@ -65,6 +80,14 @@ export function useMapViewport({
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     event.preventDefault();
+    setIsWheelZooming(true);
+    if (wheelTimerRef.current !== null) {
+      clearTimeout(wheelTimerRef.current);
+    }
+    wheelTimerRef.current = setTimeout(() => {
+      setIsWheelZooming(false);
+      wheelTimerRef.current = null;
+    }, 160);
     const delta = event.deltaY < 0 ? wheelStep : -wheelStep;
     setZoom((z) => {
       const next = clampZoom(Number((z + delta).toFixed(2)));
@@ -100,9 +123,17 @@ export function useMapViewport({
       setIsDragging(true);
     }
     if (dragRef.current.moved) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const safeZoom = zoom > 1 ? zoom : 1;
+      const vw = viewBoxWidth / safeZoom;
+      const vh = viewBoxHeight / safeZoom;
+      const svgUnitsPerPx =
+        rect.width > 0 && rect.height > 0
+          ? Math.max(vw / rect.width, vh / rect.height)
+          : 1 / safeZoom;
       setPan({
-        x: dragRef.current.originX + dx,
-        y: dragRef.current.originY + dy,
+        x: dragRef.current.originX + dx * svgUnitsPerPx,
+        y: dragRef.current.originY + dy * svgUnitsPerPx,
       });
     }
   };
@@ -138,6 +169,7 @@ export function useMapViewport({
     zoom,
     pan,
     isDragging,
+    isInteracting: isDragging || isWheelZooming,
     minZoom,
     maxZoom,
     handleZoomIn,

@@ -29,7 +29,11 @@ import {
   buildTodoIndexByTitle,
   computeMercatorToMercatorTransform,
   computeVisibleLabelPointForSvgPaths,
+  computeZoomCappedFontSize,
+  computeZoomCappedStrokeWidth,
+  computeZoomedViewBox,
   DEFAULT_GIS_COMPLETED_COLOR,
+  doesTransformedSvgPathsIntersectBounds,
   filterOutTownBlockLayers,
   findTownBlockLayersForMunicipality,
   getTownBlockLayerScope,
@@ -3234,5 +3238,107 @@ describe('Map Todo API & per-project SQLite persistence', () => {
         { edgeMargin: 32, minVisibleArea: 1200 }
       )
     ).toBeNull();
+  });
+
+  it('caps visual polygon stroke width when zoom increases', () => {
+    const baseWidth = 0.8;
+    expect(computeZoomCappedStrokeWidth(baseWidth, 1)).toBeCloseTo(baseWidth, 6);
+
+    for (const z of [2, 4, 10, 24]) {
+      const svgWidth = computeZoomCappedStrokeWidth(baseWidth, z, 1.5);
+      const visualWidth = svgWidth * z;
+      expect(visualWidth).toBeLessThanOrEqual(baseWidth * 1.5 + 1e-9);
+      expect(visualWidth).toBeGreaterThanOrEqual(baseWidth - 1e-9);
+    }
+
+    for (const z of [4, 10, 24]) {
+      const visualWidth = computeZoomCappedStrokeWidth(baseWidth, z, 1.5) * z;
+      expect(visualWidth).toBeCloseTo(baseWidth * 1.5, 6);
+    }
+
+    expect(computeZoomCappedStrokeWidth(0, 4)).toBe(0);
+    expect(computeZoomCappedStrokeWidth(-1, 4)).toBe(0);
+    expect(computeZoomCappedStrokeWidth(baseWidth, 0)).toBeCloseTo(baseWidth, 6);
+    expect(computeZoomCappedStrokeWidth(baseWidth, -3)).toBeCloseTo(baseWidth, 6);
+  });
+
+  it('caps visual polygon label font size when zoom increases', () => {
+    const baseFontSize = 9;
+    expect(computeZoomCappedFontSize(baseFontSize, 1)).toBeCloseTo(baseFontSize, 6);
+
+    for (const z of [2, 4, 10, 24]) {
+      const svgFontSize = computeZoomCappedFontSize(baseFontSize, z, 1.6);
+      const visualFontSize = svgFontSize * z;
+      expect(visualFontSize).toBeLessThanOrEqual(baseFontSize * 1.6 + 1e-9);
+      expect(visualFontSize).toBeGreaterThanOrEqual(baseFontSize - 1e-9);
+    }
+
+    for (const z of [4, 10, 24]) {
+      const visualFontSize = computeZoomCappedFontSize(baseFontSize, z, 1.6) * z;
+      expect(visualFontSize).toBeCloseTo(baseFontSize * 1.6, 6);
+    }
+
+    expect(computeZoomCappedFontSize(0, 4)).toBe(0);
+    expect(computeZoomCappedFontSize(-2, 4)).toBe(0);
+  });
+
+  it('culls off-screen surrounding background SVG paths outside viewBox bounds', () => {
+    const tokyoJson = JSON.parse(
+      fs.readFileSync(path.resolve('src/data/municipalities/13.json'), 'utf8')
+    ) as {
+      views?: Array<{
+        id: string;
+        viewBox: string;
+        projection: {
+          minX: number;
+          minY: number;
+          scale: number;
+          offsetX: number;
+          offsetY: number;
+        };
+      }>;
+    };
+    const mainlandView = tokyoJson.views?.find((v) => v.id === 'mainland')!;
+    const tokyoBounds = parseSvgViewBox(mainlandView.viewBox);
+    const prefTransform = computeMercatorToMercatorTransform(
+      JAPAN_MAP_MAINLAND_PROJECTION,
+      mainlandView.projection
+    );
+
+    for (const neighborCode of [11, 12, 14]) {
+      const prefShape = JAPAN_MAP_PREFECTURES.find((p) => p.code === neighborCode)!;
+      expect(
+        doesTransformedSvgPathsIntersectBounds(
+          prefShape.paths,
+          prefTransform,
+          tokyoBounds,
+          200
+        )
+      ).toBe(true);
+    }
+
+    for (const farCode of [1, 40]) {
+      const prefShape = JAPAN_MAP_PREFECTURES.find((p) => p.code === farCode)!;
+      expect(
+        doesTransformedSvgPathsIntersectBounds(
+          prefShape.paths,
+          prefTransform,
+          tokyoBounds,
+          200
+        )
+      ).toBe(false);
+    }
+  });
+
+  it('computes SVG viewBox string for zoom and pan offsets', () => {
+    expect(computeZoomedViewBox('0 0 800 600', 1, { x: 0, y: 0 })).toBe(
+      '0 0 800 600'
+    );
+    expect(computeZoomedViewBox('0 0 800 600', 2, { x: 0, y: 0 })).toBe(
+      '200 150 400 300'
+    );
+    expect(computeZoomedViewBox('0 0 800 600', 4, { x: 50, y: -25 })).toBe(
+      '250 250 200 150'
+    );
   });
 });

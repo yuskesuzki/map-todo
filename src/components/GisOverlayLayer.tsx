@@ -1,6 +1,8 @@
 import { useMemo } from 'react';
 import {
   buildTodoIndexByTitle,
+  computeZoomCappedFontSize,
+  computeZoomCappedStrokeWidth,
   getFeatureLabel,
   projectFeatureToSvg,
   resolveGisFeatureTodoMatch,
@@ -52,9 +54,9 @@ export function GisOverlayLayer({
   onSelectFeature,
 }: GisOverlayLayerProps) {
   const scaleInv = 1 / Math.sqrt(Math.max(1, zoom));
-  const strokeWidth = baseStrokeWidth * scaleInv;
+  const strokeWidth = computeZoomCappedStrokeWidth(baseStrokeWidth, zoom);
   const pointRadius = basePointRadius * scaleInv;
-  const fontSize = baseFontSize * scaleInv;
+  const fontSize = computeZoomCappedFontSize(baseFontSize, zoom);
 
   const todoIndex = useMemo(
     () => buildTodoIndexByTitle(records ?? {}),
@@ -176,7 +178,7 @@ export function GisOverlayLayer({
                     fontWeight={600}
                     fill="#0f172a"
                     stroke="#ffffff"
-                    strokeWidth={2.4 * scaleInv}
+                    strokeWidth={fontSize * 0.24}
                     style={{ paintOrder: 'stroke', pointerEvents: 'none' }}
                   >
                     {label}
