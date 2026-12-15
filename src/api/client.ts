@@ -263,3 +263,25 @@ export function getGisLayerExportFgbUrl(
 ): string {
   return `/api/projects/${encodeURIComponent(projectId)}/gis-layers/${encodeURIComponent(layerId)}/export.fgb`;
 }
+
+export interface LoaTownBlocksResponse {
+  prefName: string;
+  muniName: string;
+  features: GisFeature[];
+  source: 'cache' | 'loa';
+}
+
+export async function fetchLoaTownBlocks(
+  prefName: string,
+  muniName: string,
+  forceRefresh = false
+): Promise<LoaTownBlocksResponse> {
+  const params = new URLSearchParams({
+    prefName,
+    muniName,
+    ...(forceRefresh ? { refresh: 'true' } : {}),
+  });
+  return requestJson<LoaTownBlocksResponse>(
+    `/api/loa/towns?${params.toString()}`
+  );
+}

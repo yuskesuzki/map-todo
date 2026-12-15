@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { Minus, Plus, RotateCcw } from 'lucide-react';
 import { JAPAN_MAP_PREFECTURES } from '../data/japanMapData.ts';
 import {
@@ -5,7 +6,7 @@ import {
   getAreaFillIntensity,
   getContrastingTextColor,
 } from '../shared/colors.ts';
-import { projectJapanPoint } from '../shared/gis.ts';
+import { filterOutTownBlockLayers, projectJapanPoint } from '../shared/gis.ts';
 import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
 import {
   GisOverlayLayer,
@@ -54,6 +55,11 @@ export function JapanMap({
     wrapClick,
     wrapHover,
   } = useMapViewport({ minZoom: 1, maxZoom: 4, zoomStep: 0.4, wheelStep: 0.25 });
+
+  const visibleOverlayLayers = useMemo(
+    () => filterOutTownBlockLayers(gisLayers),
+    [gisLayers]
+  );
 
   return (
     <div className="relative flex h-full min-h-[480px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-sky-50/40 shadow-sm">
@@ -232,9 +238,9 @@ export function JapanMap({
               })}
             </g>
 
-            {gisLayers.length > 0 && (
+            {visibleOverlayLayers.length > 0 && (
               <GisOverlayLayer
-                layers={gisLayers}
+                layers={visibleOverlayLayers}
                 projector={projectJapanPoint}
                 records={records}
                 kanbanColumns={kanbanColumns}

@@ -155,6 +155,378 @@ export function projectMunicipalityPoint(
   ];
 }
 
+export interface MercatorProjectionParams {
+  minX: number;
+  minY: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export interface SvgAffineTransform {
+  translateX: number;
+  translateY: number;
+  scale: number;
+}
+
+/**
+ * 同一のメルカトル式（x = offsetX + (lon - minX) * scale, y = offsetY + (-mercatorYDeg(lat) - minY) * scale）
+ * を持つ2つの投影パラメータ間で、source 上の SVG 座標を target 上の SVG 座標に変換する
+ * 相似変換 `translate(translateX, translateY) scale(scale)` を計算する。
+ */
+export function computeMercatorToMercatorTransform(
+  source: MercatorProjectionParams,
+  target: MercatorProjectionParams
+): SvgAffineTransform {
+  const scale = target.scale / source.scale;
+  const translateX =
+    target.offsetX -
+    scale * source.offsetX +
+    (source.minX - target.minX) * target.scale;
+  const translateY =
+    target.offsetY -
+    scale * source.offsetY +
+    (source.minY - target.minY) * target.scale;
+  return { translateX, translateY, scale };
+}
+
+/**
+ * 指定された経度・緯度 BBox を width x height (余白 padding) の SVG 領域に収める
+ * MunicipalityProjection 互換のメルカトル投影パラメータを生成する。
+ */
+export function buildMercatorProjectionForBBox(
+  bbox: [number, number, number, number],
+  width: number,
+  height: number,
+  padding = 48
+): MunicipalityProjection {
+  const [minLng, minLat, maxLng, maxLat] = bbox;
+  const minY = -mercatorYDeg(maxLat);
+  const maxY = -mercatorYDeg(minLat);
+  const rawSpanLng = Math.max(0, maxLng - minLng);
+  const rawSpanY = Math.max(0, maxY - minY);
+  const spanLng = Math.max(1e-5, rawSpanLng);
+  const spanY = Math.max(1e-5, rawSpanY);
+  const availW = Math.max(1, width - padding * 2);
+  const availH = Math.max(1, height - padding * 2);
+  const scale = Math.min(availW / spanLng, availH / spanY);
+  const offsetX = (width - rawSpanLng * scale) / 2;
+  const offsetY = (height - rawSpanY * scale) / 2;
+  return {
+    minX: minLng,
+    minY,
+    scale,
+    offsetX,
+    offsetY,
+  };
+}
+
+export interface SvgBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export interface ClippedLabelPlacement {
+  x: number;
+  y: number;
+  visibleArea: number;
+}
+
+/**
+ * SVG の viewBox 文字列 ("x y w h") を矩形範囲に変換する。
+ */
+export function parseSvgViewBox(viewBox: string): SvgBounds {
+  const parts = viewBox
+    .trim()
+    .split(/[\s,]+/)
+    .filter((s) => s.length > 0)
+    .map(Number);
+  if (parts.length < 4 || parts.slice(0, 4).some((n) => !Number.isFinite(n))) {
+    return { minX: 0, minY: 0, maxX: 800, maxY: 600 };
+  }
+  const [x, y, w, h] = parts;
+  if (w <= 0 || h <= 0) {
+    return { minX: 0, minY: 0, maxX: 800, maxY: 600 };
+  }
+  return { minX: x, minY: y, maxX: x + w, maxY: y + h };
+}
+
+function computeRingAreaAndCentroid(
+  ring: readonly [number, number][]
+): { area: number; cx: number; cy: number } {
+  const n = ring.length;
+  if (n === 0) return { area: 0, cx: 0, cy: 0 };
+  let area2 = 0;
+  let cxAcc = 0;
+  let cyAcc = 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[(i + 1) % n];
+    const cross = xi * yj - xj * yi;
+    area2 += cross;
+    cxAcc += (xi + xj) * cross;
+    cyAcc += (yi + yj) * cross;
+    sumX += xi;
+    sumY += yi;
+  }
+  if (Math.abs(area2) < 1e-9) {
+    return { area: 0, cx: sumX / n, cy: sumY / n };
+  }
+  return {
+    area: Math.abs(area2) / 2,
+    cx: cxAcc / (3 * area2),
+    cy: cyAcc / (3 * area2),
+  };
+}
+
+function parseSvgPathOuterRing(d: string): [number, number][] | null {
+  const segments = d.split(/(?=[Mm])/).filter((s) => s.trim().length > 0);
+  let bestRing: [number, number][] | null = null;
+  let bestArea = -1;
+
+  for (const seg of segments) {
+    const coords: [number, number][] = [];
+    const regex = /(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)/g;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(seg)) !== null) {
+      const x = Number(match[1]);
+      const y = Number(match[2]);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        coords.push([x, y]);
+      }
+    }
+    if (coords.length > 1) {
+      const first = coords[0];
+      const last = coords[coords.length - 1];
+      if (first[0] === last[0] && first[1] === last[1]) {
+        coords.pop();
+      }
+    }
+    if (coords.length < 3) continue;
+    const { area } = computeRingAreaAndCentroid(coords);
+    if (area > bestArea) {
+      bestArea = area;
+      bestRing = coords;
+    }
+  }
+
+  return bestRing;
+}
+
+function clipRingToEdge(
+  ring: readonly [number, number][],
+  inside: (p: [number, number]) => boolean,
+  intersect: (a: [number, number], b: [number, number]) => [number, number]
+): [number, number][] {
+  if (ring.length === 0) return [];
+  const out: [number, number][] = [];
+  let prev = ring[ring.length - 1];
+  for (const curr of ring) {
+    const currIn = inside(curr);
+    const prevIn = inside(prev);
+    if (currIn) {
+      if (!prevIn) {
+        out.push(intersect(prev, curr));
+      }
+      out.push(curr);
+    } else if (prevIn) {
+      out.push(intersect(prev, curr));
+    }
+    prev = curr;
+  }
+  return out;
+}
+
+function clipRingToRect(
+  ring: readonly [number, number][],
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): [number, number][] {
+  let clipped = clipRingToEdge(
+    ring,
+    (p) => p[0] >= minX,
+    (a, b) => {
+      if (b[0] === a[0]) return [minX, a[1]];
+      const t = (minX - a[0]) / (b[0] - a[0]);
+      return [minX, a[1] + (b[1] - a[1]) * t];
+    }
+  );
+  clipped = clipRingToEdge(
+    clipped,
+    (p) => p[0] <= maxX,
+    (a, b) => {
+      if (b[0] === a[0]) return [maxX, a[1]];
+      const t = (maxX - a[0]) / (b[0] - a[0]);
+      return [maxX, a[1] + (b[1] - a[1]) * t];
+    }
+  );
+  clipped = clipRingToEdge(
+    clipped,
+    (p) => p[1] >= minY,
+    (a, b) => {
+      if (b[1] === a[1]) return [a[0], minY];
+      const t = (minY - a[1]) / (b[1] - a[1]);
+      return [a[0] + (b[0] - a[0]) * t, minY];
+    }
+  );
+  clipped = clipRingToEdge(
+    clipped,
+    (p) => p[1] <= maxY,
+    (a, b) => {
+      if (b[1] === a[1]) return [a[0], maxY];
+      const t = (maxY - a[1]) / (b[1] - a[1]);
+      return [a[0] + (b[0] - a[0]) * t, maxY];
+    }
+  );
+  return clipped;
+}
+
+function isPointInRing(
+  px: number,
+  py: number,
+  ring: readonly [number, number][]
+): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function findInteriorScanlinePoint(
+  ring: readonly [number, number][]
+): [number, number] {
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [, y] of ring) {
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  let bestSpan = -1;
+  let bestPoint: [number, number] = ring[0];
+  for (let step = 1; step <= 7; step++) {
+    const y = minY + ((maxY - minY) * step) / 8;
+    const xs: number[] = [];
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i];
+      const [xj, yj] = ring[j];
+      if ((yi > y) !== (yj > y)) {
+        xs.push(xi + ((y - yi) * (xj - xi)) / (yj - yi));
+      }
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const span = xs[k + 1] - xs[k];
+      if (span > bestSpan) {
+        bestSpan = span;
+        bestPoint = [(xs[k] + xs[k + 1]) / 2, y];
+      }
+    }
+  }
+  return bestPoint;
+}
+
+/**
+ * 背景ポリゴン群（SVG パス文字列配列）を transform で変換し、bounds 内側余白でクリップした上で
+ * 可視面積が最大のポリゴン内部にラベル表示位置を算出する。
+ */
+export function computeVisibleLabelPointForSvgPaths(
+  paths: readonly string[],
+  transform: SvgAffineTransform,
+  bounds: SvgBounds,
+  options?: {
+    preferredPoint?: [number, number];
+    minVisibleArea?: number;
+    edgeMargin?: number;
+  }
+): ClippedLabelPlacement | null {
+  const edgeMargin = options?.edgeMargin ?? 28;
+  const minVisibleArea = options?.minVisibleArea ?? 600;
+  const marginX = Math.min(edgeMargin, (bounds.maxX - bounds.minX) * 0.25);
+  const marginY = Math.min(edgeMargin, (bounds.maxY - bounds.minY) * 0.25);
+  const clipMinX = bounds.minX + marginX;
+  const clipMaxX = bounds.maxX - marginX;
+  const clipMinY = bounds.minY + marginY;
+  const clipMaxY = bounds.maxY - marginY;
+
+  if (options?.preferredPoint) {
+    const [px, py] = options.preferredPoint;
+    if (
+      Number.isFinite(px) &&
+      Number.isFinite(py) &&
+      px >= clipMinX &&
+      px <= clipMaxX &&
+      py >= clipMinY &&
+      py <= clipMaxY
+    ) {
+      return { x: px, y: py, visibleArea: Math.max(minVisibleArea, 1) };
+    }
+  }
+
+  let bestClipped: [number, number][] | null = null;
+  let bestArea = 0;
+  let bestCx = 0;
+  let bestCy = 0;
+
+  for (const d of paths) {
+    const rawRing = parseSvgPathOuterRing(d);
+    if (!rawRing) continue;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const ring: [number, number][] = rawRing.map(([rx, ry]) => {
+      const tx = rx * transform.scale + transform.translateX;
+      const ty = ry * transform.scale + transform.translateY;
+      if (tx < minX) minX = tx;
+      if (ty < minY) minY = ty;
+      if (tx > maxX) maxX = tx;
+      if (ty > maxY) maxY = ty;
+      return [tx, ty];
+    });
+
+    if (
+      maxX < clipMinX ||
+      minX > clipMaxX ||
+      maxY < clipMinY ||
+      minY > clipMaxY
+    ) {
+      continue;
+    }
+
+    const clipped = clipRingToRect(ring, clipMinX, clipMinY, clipMaxX, clipMaxY);
+    if (clipped.length < 3) continue;
+
+    const { area, cx, cy } = computeRingAreaAndCentroid(clipped);
+    if (area >= minVisibleArea && area > bestArea) {
+      bestArea = area;
+      bestClipped = clipped;
+      bestCx = cx;
+      bestCy = cy;
+    }
+  }
+
+  if (!bestClipped) return null;
+
+  if (isPointInRing(bestCx, bestCy, bestClipped)) {
+    return { x: bestCx, y: bestCy, visibleArea: bestArea };
+  }
+  const [ix, iy] = findInteriorScanlinePoint(bestClipped);
+  return { x: ix, y: iy, visibleArea: bestArea };
+}
+
 function normalizePosition(raw: unknown): LonLat | null {
   if (!Array.isArray(raw) || raw.length < 2) {
     return null;
@@ -657,4 +1029,85 @@ export function shouldShowGisFeatureForKanbanFilter(
     }
   }
   return false;
+}
+
+export interface TownBlockLayerScope {
+  prefName: string;
+  muniName: string;
+}
+
+export function getTownBlockLayerScope(
+  layer: Pick<GisLayer, 'name' | 'features'>
+): TownBlockLayerScope | null {
+  if (layer.features.length === 0) {
+    return null;
+  }
+
+  for (const feat of layer.features) {
+    if (
+      feat.geometry.type !== 'Polygon' &&
+      feat.geometry.type !== 'MultiPolygon'
+    ) {
+      return null;
+    }
+  }
+
+  const firstProps = layer.features[0]?.properties ?? {};
+  const prefName =
+    typeof firstProps.prefName === 'string'
+      ? firstProps.prefName.trim()
+      : typeof firstProps['都道府県'] === 'string'
+      ? firstProps['都道府県'].trim()
+      : '';
+  const muniName =
+    typeof firstProps.muniName === 'string'
+      ? firstProps.muniName.trim()
+      : typeof firstProps['市区町村'] === 'string'
+      ? firstProps['市区町村'].trim()
+      : '';
+
+  if (!prefName || !muniName) {
+    return null;
+  }
+
+  const hasLoaMarker =
+    (typeof firstProps.loaUri === 'string' && firstProps.loaUri.trim().length > 0) ||
+    firstProps.loaTownBlock === true ||
+    layer.name.includes('町丁目') ||
+    layer.name.includes('街区');
+
+  if (!hasLoaMarker) {
+    return null;
+  }
+
+  return { prefName, muniName };
+}
+
+export function isTownBlockGisLayer(
+  layer: Pick<GisLayer, 'name' | 'features'>
+): boolean {
+  return getTownBlockLayerScope(layer) !== null;
+}
+
+export function findTownBlockLayersForMunicipality(
+  layers: readonly GisLayer[],
+  prefName: string,
+  muniName: string
+): GisLayer[] {
+  const targetPref = prefName.trim();
+  const targetMuni = muniName.trim();
+  if (!targetPref || !targetMuni) return [];
+
+  return layers.filter((layer) => {
+    const scope = getTownBlockLayerScope(layer);
+    return (
+      scope !== null &&
+      scope.prefName === targetPref &&
+      scope.muniName === targetMuni
+    );
+  });
+}
+
+export function filterOutTownBlockLayers(layers: readonly GisLayer[]): GisLayer[] {
+  return layers.filter((layer) => !isTownBlockGisLayer(layer));
 }

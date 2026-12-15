@@ -24,6 +24,7 @@ import {
   buildTodoIndexByTitle,
   EXTERNAL_GIS_STORAGE_THRESHOLD,
   GIS_UNREGISTERED_COLOR,
+  isTownBlockGisLayer,
   parseGeoJsonToFeatures,
   resolveGisFeatureTodoMatch,
 } from '../shared/gis.ts';
@@ -457,6 +458,11 @@ export function GisLayerPanel({
                               <span className="truncate text-xs font-bold text-slate-900">
                                 {layer.name}
                               </span>
+                              {isTownBlockGisLayer(layer) && (
+                                <span className="inline-flex shrink-0 items-center rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                                  街区地図用
+                                </span>
+                              )}
                               <span
                                 className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                                   layer.storageType === 'flatgeobuf'

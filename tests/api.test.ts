@@ -7,6 +7,10 @@ import { createApp } from '../server/app.ts';
 import { createMcpServer } from '../server/mcp.ts';
 import { formatGeocodedAddress, getGeocodeLevelLabel } from '../src/api/geocoder.ts';
 import { findTodoGisFeature } from '../src/components/TodoLocationDialog.tsx';
+import {
+  JAPAN_MAP_MAINLAND_PROJECTION,
+  JAPAN_MAP_PREFECTURES,
+} from '../src/data/japanMapData.ts';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
 import { resolveAreaByQuery } from '../src/shared/areas.ts';
 import {
@@ -21,12 +25,21 @@ import {
   isValidDateString,
 } from '../src/shared/datetime.ts';
 import {
+  buildMercatorProjectionForBBox,
   buildTodoIndexByTitle,
+  computeMercatorToMercatorTransform,
+  computeVisibleLabelPointForSvgPaths,
   DEFAULT_GIS_COMPLETED_COLOR,
+  filterOutTownBlockLayers,
+  findTownBlockLayersForMunicipality,
+  getTownBlockLayerScope,
   GIS_UNREGISTERED_COLOR,
+  isTownBlockGisLayer,
   parseGeoJsonToFeatures,
+  parseSvgViewBox,
   projectFeatureToSvg,
   projectJapanPoint,
+  projectMunicipalityPoint,
   projectWorldPoint,
   resolveGisFeatureTodoMatch,
   resolveGisFeatureVisualStyle,
@@ -2905,5 +2918,321 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       '雲取山'
     );
     expect(foundByCustomProp?.feature.id).toBe('feat-mt-legacy');
+  });
+
+  it('fetches and caches LOA town block polygons via /api/loa/towns', async () => {
+    let fetchCount = 0;
+    const mockApp = createApp(tempDir, {
+      loaFetcher: async (url) => {
+        fetchCount++;
+        const decoded = decodeURIComponent(url);
+        if (decoded.endsWith('/東京都千代田区.json')) {
+          return new Response(
+            JSON.stringify({
+              'https://uedayou.net/loa/東京都千代田区': {
+                'http://purl.org/dc/terms/hasPart': [
+                  { type: 'uri', value: 'https://uedayou.net/loa/東京都千代田区丸の内' },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (decoded.endsWith('/東京都千代田区丸の内.json')) {
+          return new Response(
+            JSON.stringify({
+              'https://uedayou.net/loa/東京都千代田区丸の内': {
+                'http://imi.go.jp/ns/core/rdf#表記': [
+                  { type: 'literal', value: '東京都千代田区丸の内' },
+                ],
+                'http://purl.org/dc/terms/hasPart': [
+                  { type: 'uri', value: 'https://uedayou.net/loa/東京都千代田区丸の内1丁目' },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (decoded.endsWith('/東京都千代田区丸の内1丁目.geojson')) {
+          return new Response(
+            JSON.stringify({
+              type: 'Feature',
+              geometry: {
+                type: 'Polygon',
+                coordinates: [
+                  [
+                    [139.76, 35.68],
+                    [139.77, 35.68],
+                    [139.77, 35.69],
+                    [139.76, 35.69],
+                    [139.76, 35.68],
+                  ],
+                ],
+              },
+              properties: {},
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    // Missing query params -> 400
+    const badRes = await mockApp.request('/api/loa/towns?prefName=東京都');
+    expect(badRes.status).toBe(400);
+
+    // First fetch hits mock LOA fetcher and caches result
+    const res1 = await mockApp.request('/api/loa/towns?prefName=東京都&muniName=千代田区');
+    expect(res1.status).toBe(200);
+    const data1 = (await res1.json()) as {
+      source: string;
+      features: GisFeature[];
+    };
+    expect(data1.source).toBe('loa');
+    expect(data1.features).toHaveLength(1);
+    expect(data1.features[0].properties.name).toBe('丸の内1丁目');
+    expect(fetchCount).toBe(3);
+
+    // Second fetch reads from disk cache without calling LOA fetcher
+    const res2 = await mockApp.request('/api/loa/towns?prefName=東京都&muniName=千代田区');
+    expect(res2.status).toBe(200);
+    const data2 = (await res2.json()) as {
+      source: string;
+      features: GisFeature[];
+    };
+    expect(data2.source).toBe('cache');
+    expect(data2.features).toHaveLength(1);
+    expect(fetchCount).toBe(3);
+  });
+
+  it('identifies and filters town-block GIS layers per municipality', () => {
+    const chiyodaTownLayer = {
+      id: 'layer-town-chiyoda',
+      name: '東京都千代田区（町丁目）',
+      color: '#3b82f6',
+      opacity: 0.65,
+      visible: true,
+      showLabels: true,
+      labelProperty: 'name',
+      todoSyncEnabled: true,
+      completedColor: '#22c55e',
+      todoMatchProperty: 'name',
+      storageType: 'sqlite' as const,
+      featureCount: 1,
+      bbox: null,
+      createdAt: '2026-12-15T00:00:00Z',
+      features: [
+        {
+          id: 'loa-1',
+          geometry: {
+            type: 'Polygon' as const,
+            coordinates: [
+              [
+                [139.76, 35.68],
+                [139.77, 35.68],
+                [139.77, 35.69],
+                [139.76, 35.69],
+                [139.76, 35.68],
+              ],
+            ],
+          },
+          properties: {
+            name: '丸の内1丁目',
+            prefName: '東京都',
+            muniName: '千代田区',
+            loaUri: 'https://uedayou.net/loa/東京都千代田区丸の内1丁目',
+          },
+        },
+      ],
+    };
+
+    const pointPinLayer = {
+      ...chiyodaTownLayer,
+      id: 'layer-pins',
+      name: 'ToDo位置情報',
+      features: [
+        {
+          id: 'pin-1',
+          geometry: { type: 'Point' as const, coordinates: [139.7671, 35.6812] },
+          properties: { name: '東京駅', prefName: '東京都', muniName: '千代田区' },
+        },
+      ],
+    };
+
+    const airportPolygonLayer = {
+      ...chiyodaTownLayer,
+      id: 'layer-airport',
+      name: 'C28-21_Airport',
+      features: [
+        {
+          id: 'ap-1',
+          geometry: chiyodaTownLayer.features[0].geometry,
+          properties: { C28_005: '東京国際空港' },
+        },
+      ],
+    };
+
+    expect(isTownBlockGisLayer(chiyodaTownLayer)).toBe(true);
+    expect(getTownBlockLayerScope(chiyodaTownLayer)).toEqual({
+      prefName: '東京都',
+      muniName: '千代田区',
+    });
+
+    expect(isTownBlockGisLayer(pointPinLayer)).toBe(false);
+    expect(isTownBlockGisLayer(airportPolygonLayer)).toBe(false);
+
+    const allLayers = [chiyodaTownLayer, pointPinLayer, airportPolygonLayer];
+    expect(filterOutTownBlockLayers(allLayers).map((l) => l.id)).toEqual([
+      'layer-pins',
+      'layer-airport',
+    ]);
+    expect(
+      findTownBlockLayersForMunicipality(allLayers, '東京都', '千代田区').map(
+        (l) => l.id
+      )
+    ).toEqual(['layer-town-chiyoda']);
+    expect(
+      findTownBlockLayersForMunicipality(allLayers, '東京都', '新宿区')
+    ).toEqual([]);
+  });
+
+  it('builds Mercator projections for bbox and aligns surrounding background transforms accurately', () => {
+    const bbox: [number, number, number, number] = [139.73, 35.67, 139.78, 35.70];
+    const width = 800;
+    const height = 560;
+    const padding = 56;
+    const townProj = buildMercatorProjectionForBBox(bbox, width, height, padding);
+
+    const corners: [number, number][] = [
+      [bbox[0], bbox[1]],
+      [bbox[0], bbox[3]],
+      [bbox[2], bbox[1]],
+      [bbox[2], bbox[3]],
+    ];
+    for (const corner of corners) {
+      const [px, py] = projectMunicipalityPoint(corner, townProj);
+      expect(px).toBeGreaterThanOrEqual(padding - 1e-6);
+      expect(px).toBeLessThanOrEqual(width - padding + 1e-6);
+      expect(py).toBeGreaterThanOrEqual(padding - 1e-6);
+      expect(py).toBeLessThanOrEqual(height - padding + 1e-6);
+    }
+
+    const tokyoStation: [number, number] = [139.7671, 35.6812];
+    const [japanX, japanY] = projectJapanPoint(tokyoStation);
+    const [directX, directY] = projectMunicipalityPoint(tokyoStation, townProj);
+    const transform = computeMercatorToMercatorTransform(
+      JAPAN_MAP_MAINLAND_PROJECTION,
+      townProj
+    );
+    const transformedX = japanX * transform.scale + transform.translateX;
+    const transformedY = japanY * transform.scale + transform.translateY;
+
+    expect(transformedX).toBeCloseTo(directX, 6);
+    expect(transformedY).toBeCloseTo(directY, 6);
+  });
+
+  it('computes visible label placements inside viewBox for partially clipped surrounding polygons', () => {
+    const bounds = parseSvgViewBox('0 0 800 600');
+    expect(bounds).toEqual({ minX: 0, minY: 0, maxX: 800, maxY: 600 });
+
+    const identity = { translateX: 0, translateY: 0, scale: 1 };
+
+    // Polygon whose overall centroid is outside y < 0, partially overlapping [0..800, 0..160]
+    const clippedTop = computeVisibleLabelPointForSvgPaths(
+      ['M100,-500 L500,-500 L500,160 L100,160 Z'],
+      identity,
+      bounds,
+      { edgeMargin: 28, minVisibleArea: 600 }
+    );
+    expect(clippedTop).not.toBeNull();
+    expect(clippedTop!.x).toBeGreaterThanOrEqual(28);
+    expect(clippedTop!.x).toBeLessThanOrEqual(772);
+    expect(clippedTop!.y).toBeGreaterThanOrEqual(28);
+    expect(clippedTop!.y).toBeLessThanOrEqual(572);
+
+    // Completely off-screen polygon -> null
+    expect(
+      computeVisibleLabelPointForSvgPaths(
+        ['M900,100 L1200,100 L1200,400 L900,400 Z'],
+        identity,
+        bounds
+      )
+    ).toBeNull();
+
+    // Polygon with visible area smaller than minVisibleArea -> null
+    expect(
+      computeVisibleLabelPointForSvgPaths(
+        ['M100,100 L110,100 L110,110 L100,110 Z'],
+        identity,
+        bounds,
+        { minVisibleArea: 600 }
+      )
+    ).toBeNull();
+
+    // preferredPoint inside margin is prioritized; outside falls back to clipped interior
+    const poly = ['M100,100 L400,100 L400,300 L100,300 Z'];
+    expect(
+      computeVisibleLabelPointForSvgPaths(poly, identity, bounds, {
+        preferredPoint: [220, 180],
+        edgeMargin: 28,
+      })
+    ).toMatchObject({ x: 220, y: 180 });
+
+    const fallback = computeVisibleLabelPointForSvgPaths(poly, identity, bounds, {
+      preferredPoint: [-50, -50],
+      edgeMargin: 28,
+    });
+    expect(fallback).not.toBeNull();
+    expect(fallback!.x).toBeCloseTo(250, 4);
+    expect(fallback!.y).toBeCloseTo(200, 4);
+
+    // Real data test: Tokyo mainland view with bordering prefectures (Saitama 11, Chiba 12, Kanagawa 14) vs Hokkaido (1)
+    const tokyoJson = JSON.parse(
+      fs.readFileSync(path.resolve('src/data/municipalities/13.json'), 'utf8')
+    ) as {
+      views?: Array<{
+        id: string;
+        viewBox: string;
+        projection: {
+          minX: number;
+          minY: number;
+          scale: number;
+          offsetX: number;
+          offsetY: number;
+        };
+      }>;
+    };
+    const mainlandView = tokyoJson.views?.find((v) => v.id === 'mainland')!;
+    const tokyoBounds = parseSvgViewBox(mainlandView.viewBox);
+    const prefTransform = computeMercatorToMercatorTransform(
+      JAPAN_MAP_MAINLAND_PROJECTION,
+      mainlandView.projection
+    );
+
+    for (const neighborCode of [11, 12, 14]) {
+      const prefShape = JAPAN_MAP_PREFECTURES.find((p) => p.code === neighborCode)!;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        prefShape.paths,
+        prefTransform,
+        tokyoBounds,
+        { edgeMargin: 32, minVisibleArea: 1200 }
+      );
+      expect(placement).not.toBeNull();
+      expect(placement!.x).toBeGreaterThanOrEqual(32);
+      expect(placement!.x).toBeLessThanOrEqual(tokyoBounds.maxX - 32);
+      expect(placement!.y).toBeGreaterThanOrEqual(32);
+      expect(placement!.y).toBeLessThanOrEqual(tokyoBounds.maxY - 32);
+    }
+
+    const hokkaidoShape = JAPAN_MAP_PREFECTURES.find((p) => p.code === 1)!;
+    expect(
+      computeVisibleLabelPointForSvgPaths(
+        hokkaidoShape.paths,
+        prefTransform,
+        tokyoBounds,
+        { edgeMargin: 32, minVisibleArea: 1200 }
+      )
+    ).toBeNull();
   });
 });

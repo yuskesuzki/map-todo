@@ -14,19 +14,49 @@ import {
   X,
 } from 'lucide-react';
 import {
+  createGisLayer,
+  fetchLoaTownBlocks,
+  upsertGisLayerFeature,
+} from '../api/client.ts';
+import {
+  JAPAN_MAP_MAINLAND_PROJECTION,
+  JAPAN_MAP_PREFECTURES,
+} from '../data/japanMapData.ts';
+import {
   loadPrefectureMunicipalityMap,
   type MunicipalityPolygon,
   type PrefectureMunicipalityMapData,
 } from '../data/municipalities/loader.ts';
 import { getContrastingTextColor } from '../shared/colors.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
-import { projectMunicipalityPoint } from '../shared/gis.ts';
+import {
+  bboxesIntersect,
+  buildMercatorProjectionForBBox,
+  computeFeaturesBBox,
+  computeGeometryBBox,
+  computeMercatorToMercatorTransform,
+  computeVisibleLabelPointForSvgPaths,
+  filterOutTownBlockLayers,
+  findTownBlockLayersForMunicipality,
+  parseSvgViewBox,
+  projectFeatureToSvg,
+  projectMunicipalityPoint,
+  resolveKanbanColorForMatchedTodos,
+  shouldShowGisFeatureForKanbanFilter,
+} from '../shared/gis.ts';
+import { PREFECTURE_BY_CODE } from '../shared/prefectures.ts';
+import {
+  DEFAULT_KANBAN_COLUMNS,
+  resolveKanbanColumnId,
+} from '../shared/kanban.ts';
 import type {
   AreaInfo,
   AreaRecord,
+  GisFeature,
   GisLayer,
   KanbanColumn,
   MasterUser,
+  ProjectDetail,
   TodoItem,
   UpsertAreaRecordInput,
   UserSnapshot,
@@ -39,6 +69,7 @@ import { UserBadge } from './UserBadge.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
 interface MunicipalityMapDialogProps {
+  projectId?: string;
   area: AreaInfo | null;
   record?: AreaRecord;
   allRecords?: Record<string, AreaRecord>;
@@ -49,6 +80,7 @@ interface MunicipalityMapDialogProps {
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
   onOpenGisPanel?: () => void;
+  onProjectUpdated?: (updated: ProjectDetail) => void;
   users: MasterUser[];
   selectedUserId: string | null;
   onSelectUserId: (userId: string | null) => void;
@@ -61,6 +93,7 @@ interface MunicipalityMapDialogProps {
 }
 
 export function MunicipalityMapDialog({
+  projectId,
   area,
   record,
   allRecords,
@@ -71,6 +104,7 @@ export function MunicipalityMapDialog({
   selectedGisFeatureKey,
   onSelectGisFeature,
   onOpenGisPanel,
+  onProjectUpdated,
   users,
   selectedUserId,
   onSelectUserId,
@@ -88,6 +122,20 @@ export function MunicipalityMapDialog({
   const [hoveredMuni, setHoveredMuni] = useState<MunicipalityPolygon | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
   const [showLabels, setShowLabels] = useState(true);
+
+  // 町丁目（街区）マップ用 state
+  const [townViewMuni, setTownViewMuni] = useState<MunicipalityPolygon | null>(null);
+  const [townActiveLayerId, setTownActiveLayerId] = useState<string | null>(null);
+  const [townFeatures, setTownFeatures] = useState<GisFeature[]>([]);
+  const [townLoading, setTownLoading] = useState(false);
+  const [townError, setTownError] = useState<string | null>(null);
+  const [hoveredTownFeature, setHoveredTownFeature] = useState<GisFeature | null>(null);
+  const [showTownLabels, setShowTownLabels] = useState(true);
+  const [selectedTownFeature, setSelectedTownFeature] = useState<GisFeature | null>(null);
+  const [townTodoColumnId, setTownTodoColumnId] = useState<string>('');
+  const [townTodoMemo, setTownTodoMemo] = useState<string>('');
+  const [townActionBusy, setTownActionBusy] = useState(false);
+  const [townNotice, setTownNotice] = useState<string | null>(null);
   const [activeViewId, setActiveViewId] = useState<'mainland' | 'islands' | 'all'>('mainland');
 
   const [selectedMuni, setSelectedMuni] = useState<MunicipalityPolygon | null>(null);
@@ -110,6 +158,13 @@ export function MunicipalityMapDialog({
     wrapClick,
   } = useMapViewport({ minZoom: 1, maxZoom: 24, zoomStep: 0.7, wheelStep: 0.35 });
 
+  const townViewport = useMapViewport({
+    minZoom: 1,
+    maxZoom: 24,
+    zoomStep: 0.7,
+    wheelStep: 0.35,
+  });
+
   useEffect(() => {
     if (!area) {
       setMapData(null);
@@ -125,7 +180,13 @@ export function MunicipalityMapDialog({
     setSelectedMuni(null);
     setHoveredMuni(null);
     setTooltipPos(null);
+    setTownViewMuni(null);
+    setTownActiveLayerId(null);
+    setTownFeatures([]);
+    setSelectedTownFeature(null);
+    setHoveredTownFeature(null);
     handleResetView();
+    townViewport.handleResetView();
 
     loadPrefectureMunicipalityMap(area.code)
       .then((data) => {
@@ -157,18 +218,25 @@ export function MunicipalityMapDialog({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || isSubmitting) {
+      if (event.key !== 'Escape' || isSubmitting || townActionBusy) {
         return;
       }
-      if (selectedMuni) {
+      if (selectedTownFeature) {
+        setSelectedTownFeature(null);
+      } else if (selectedMuni) {
         setSelectedMuni(null);
+      } else if (townViewMuni) {
+        setTownViewMuni(null);
+        setTownActiveLayerId(null);
+        setTownFeatures([]);
+        setHoveredTownFeature(null);
       } else {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [area, isSubmitting, selectedMuni, onClose]);
+  }, [area, isSubmitting, townActionBusy, selectedTownFeature, selectedMuni, townViewMuni, onClose]);
 
   const todos = useMemo(() => record?.todos ?? [], [record]);
 
@@ -179,6 +247,27 @@ export function MunicipalityMapDialog({
     }
     return map;
   }, [todos]);
+
+  const todoById = useMemo(() => {
+    const map = new Map<string, TodoItem>();
+    for (const todo of todos) {
+      map.set(todo.id, todo);
+    }
+    return map;
+  }, [todos]);
+
+  const effectiveColumns = useMemo(
+    () =>
+      kanbanColumns && kanbanColumns.length > 0
+        ? kanbanColumns
+        : DEFAULT_KANBAN_COLUMNS,
+    [kanbanColumns]
+  );
+
+  const nonTownGisLayers = useMemo(
+    () => filterOutTownBlockLayers(gisLayers),
+    [gisLayers]
+  );
 
   const activeUserSnapshot: UserSnapshot | null = useMemo(() => {
     if (!selectedUserId) {
@@ -213,18 +302,227 @@ export function MunicipalityMapDialog({
     };
   }, [mapData, activeViewId]);
 
+  const townLayersByMuniName = useMemo(() => {
+    const map = new Map<string, GisLayer[]>();
+    if (!area || !activeView) return map;
+    for (const muni of activeView.municipalities) {
+      const matched = findTownBlockLayersForMunicipality(
+        gisLayers,
+        area.name,
+        muni.name
+      );
+      if (matched.length > 0) {
+        map.set(muni.name, matched);
+      }
+    }
+    return map;
+  }, [area, activeView, gisLayers]);
+
+  const surroundingPrefShapes = useMemo(() => {
+    if (!area) return [];
+    const codeNum = Number(area.code);
+    // 沖縄県(47)は本土とは別投影 (JAPAN_MAP_OKINAWA_PROJECTION) で周囲に隣接陸地がないため除外
+    if (!Number.isFinite(codeNum) || codeNum === 47) return [];
+    return JAPAN_MAP_PREFECTURES.filter(
+      (pref) => pref.code !== codeNum && pref.code !== 47
+    );
+  }, [area]);
+
+  const prefBgTransform = useMemo(() => {
+    if (!activeView?.projection || surroundingPrefShapes.length === 0) {
+      return null;
+    }
+    return computeMercatorToMercatorTransform(
+      JAPAN_MAP_MAINLAND_PROJECTION,
+      activeView.projection
+    );
+  }, [activeView, surroundingPrefShapes]);
+
+  const townProjection = useMemo(() => {
+    const bbox = computeFeaturesBBox(townFeatures);
+    if (!bbox) return null;
+    const [minLng, minLat, maxLng, maxLat] = bbox;
+    const padLng = Math.max(0.001, (maxLng - minLng) * 0.15);
+    const padLat = Math.max(0.001, (maxLat - minLat) * 0.15);
+    const paddedBBox: [number, number, number, number] = [
+      minLng - padLng,
+      minLat - padLat,
+      maxLng + padLng,
+      maxLat + padLat,
+    ];
+    const width = 800;
+    const height = 560;
+    const projection = buildMercatorProjectionForBBox(bbox, width, height, 56);
+    const projector = (pt: [number, number]): [number, number] =>
+      projectMunicipalityPoint(pt, projection);
+    return {
+      viewBox: `0 0 ${width} ${height}`,
+      width,
+      height,
+      projection,
+      projector,
+      paddedBBox,
+    };
+  }, [townFeatures]);
+
+  const townPrefBgTransform = useMemo(() => {
+    if (!townProjection || surroundingPrefShapes.length === 0) {
+      return null;
+    }
+    return computeMercatorToMercatorTransform(
+      JAPAN_MAP_MAINLAND_PROJECTION,
+      townProjection.projection
+    );
+  }, [townProjection, surroundingPrefShapes]);
+
+  const townMuniBgTransform = useMemo(() => {
+    if (!townProjection || !activeView?.projection) {
+      return null;
+    }
+    return computeMercatorToMercatorTransform(
+      activeView.projection,
+      townProjection.projection
+    );
+  }, [townProjection, activeView]);
+
+  const surroundingPrefLabels = useMemo(() => {
+    if (!activeView || !prefBgTransform || surroundingPrefShapes.length === 0) {
+      return [];
+    }
+    const bounds = parseSvgViewBox(activeView.viewBox);
+    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
+    for (const pref of surroundingPrefShapes) {
+      const name = PREFECTURE_BY_CODE[pref.code]?.name;
+      if (!name) continue;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        pref.paths,
+        prefBgTransform,
+        bounds,
+        { edgeMargin: 32, minVisibleArea: 1200 }
+      );
+      if (placement) {
+        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
+      }
+    }
+    return items;
+  }, [activeView, prefBgTransform, surroundingPrefShapes]);
+
+  const townSurroundingPrefLabels = useMemo(() => {
+    if (
+      !townProjection ||
+      !townPrefBgTransform ||
+      surroundingPrefShapes.length === 0
+    ) {
+      return [];
+    }
+    const bounds = {
+      minX: 0,
+      minY: 0,
+      maxX: townProjection.width,
+      maxY: townProjection.height,
+    };
+    const items: Array<{ code: number; name: string; x: number; y: number }> = [];
+    for (const pref of surroundingPrefShapes) {
+      const name = PREFECTURE_BY_CODE[pref.code]?.name;
+      if (!name) continue;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        pref.paths,
+        townPrefBgTransform,
+        bounds,
+        { edgeMargin: 32, minVisibleArea: 2000 }
+      );
+      if (placement) {
+        items.push({ code: pref.code, name, x: placement.x, y: placement.y });
+      }
+    }
+    return items;
+  }, [townProjection, townPrefBgTransform, surroundingPrefShapes]);
+
+  const townSurroundingMuniLabels = useMemo(() => {
+    if (
+      !townProjection ||
+      !townMuniBgTransform ||
+      !activeView ||
+      !townViewMuni
+    ) {
+      return [];
+    }
+    const bounds = {
+      minX: 0,
+      minY: 0,
+      maxX: townProjection.width,
+      maxY: townProjection.height,
+    };
+    const items: Array<{ code: string; name: string; x: number; y: number }> = [];
+    for (const muni of activeView.municipalities) {
+      if (muni.code === townViewMuni.code) continue;
+      const preferredX =
+        muni.labelX * townMuniBgTransform.scale +
+        townMuniBgTransform.translateX;
+      const preferredY =
+        muni.labelY * townMuniBgTransform.scale +
+        townMuniBgTransform.translateY;
+      const placement = computeVisibleLabelPointForSvgPaths(
+        muni.paths,
+        townMuniBgTransform,
+        bounds,
+        {
+          preferredPoint: [preferredX, preferredY],
+          edgeMargin: 28,
+          minVisibleArea: 800,
+        }
+      );
+      if (placement) {
+        items.push({
+          code: muni.code,
+          name: muni.name,
+          x: placement.x,
+          y: placement.y,
+        });
+      }
+    }
+    return items;
+  }, [townProjection, townMuniBgTransform, activeView, townViewMuni]);
+
+  const townOverlayGisLayers = useMemo(() => {
+    if (!townProjection) return [];
+    const { paddedBBox } = townProjection;
+    return nonTownGisLayers
+      .map((layer) => ({
+        ...layer,
+        features: layer.features.filter((f) => {
+          const fBox = computeGeometryBBox(f.geometry);
+          return fBox !== null && bboxesIntersect(fBox, paddedBBox);
+        }),
+      }))
+      .filter((layer) => layer.features.length > 0);
+  }, [nonTownGisLayers, townProjection]);
+
   if (!area) {
     return null;
   }
 
-  const effectiveColor = record?.color ?? accentColor;
-  const doneCount = todos.filter((t) => t.completed).length;
-
-  const handleClickMunicipalityCode = (muniCode: string) => {
-    const muni = activeView?.municipalities.find((m) => m.code === muniCode);
-    if (!muni) {
-      return;
+  const findTownTodo = (
+    feature: GisFeature,
+    muniName: string
+  ): TodoItem | undefined => {
+    const linkedTodoId =
+      typeof feature.properties?.todoId === 'string'
+        ? feature.properties.todoId.trim()
+        : '';
+    if (linkedTodoId) {
+      const byId = todoById.get(linkedTodoId);
+      if (byId) return byId;
     }
+    const rawName = String(feature.properties?.name ?? '').trim();
+    if (!rawName) return undefined;
+    const fullTitle = rawName.startsWith(muniName)
+      ? rawName
+      : `${muniName}${rawName}`;
+    return todoByTitle.get(fullTitle) ?? todoByTitle.get(rawName);
+  };
+
+  const openMunicipalitySubDialog = (muni: MunicipalityPolygon) => {
     const existingTodo = todoByTitle.get(muni.name);
     setSelectedMuni(muni);
     setHoveredMuni(null);
@@ -236,6 +534,240 @@ export function MunicipalityMapDialog({
       setEditCompleted(false);
       setEditComment('');
     }
+  };
+
+  const openTownMapFromLayers = (
+    muni: MunicipalityPolygon,
+    layers: GisLayer[]
+  ) => {
+    setSelectedMuni(null);
+    setSelectedTownFeature(null);
+    setHoveredMuni(null);
+    setHoveredTownFeature(null);
+    setTooltipPos(null);
+    setTownViewMuni(muni);
+    setTownActiveLayerId(layers[0]?.id ?? null);
+    setTownFeatures(layers.flatMap((l) => l.features));
+    setTownError(null);
+    setTownNotice(null);
+    setTownLoading(false);
+    townViewport.handleResetView();
+  };
+
+  const handleOpenTownMap = async (muni: MunicipalityPolygon) => {
+    setSelectedMuni(null);
+    setSelectedTownFeature(null);
+    setHoveredMuni(null);
+    setHoveredTownFeature(null);
+    setTooltipPos(null);
+    setTownViewMuni(muni);
+    const existingLayers = townLayersByMuniName.get(muni.name) ?? [];
+    setTownActiveLayerId(existingLayers[0]?.id ?? null);
+    setTownFeatures([]);
+    setTownError(null);
+    setTownNotice(null);
+    setTownLoading(true);
+    townViewport.handleResetView();
+    try {
+      const res = await fetchLoaTownBlocks(area.name, muni.name);
+      setTownFeatures(res.features);
+      if (res.features.length === 0) {
+        setTownError('この市区町村の町丁目ポリゴンが見つかりませんでした');
+      }
+    } catch (err) {
+      setTownError(
+        err instanceof Error ? err.message : '町丁目データの取得に失敗しました'
+      );
+    } finally {
+      setTownLoading(false);
+    }
+  };
+
+  const handleOpenTownFeatureDialog = (feature: GisFeature) => {
+    if (!townViewMuni) return;
+    const matched = findTownTodo(feature, townViewMuni.name);
+    if (matched) {
+      setTownTodoColumnId(
+        resolveKanbanColumnId(
+          effectiveColumns,
+          matched.completed,
+          matched.kanbanColumnId
+        )
+      );
+      setTownTodoMemo(matched.memo ?? '');
+    } else {
+      const defaultCol =
+        effectiveColumns.find((c) => !c.isDone) ?? effectiveColumns[0];
+      setTownTodoColumnId(defaultCol?.id ?? 'todo');
+      setTownTodoMemo(`${area.name}${townViewMuni.name}（住所LOD）`);
+    }
+    setHoveredTownFeature(null);
+    setTooltipPos(null);
+    setSelectedTownFeature(feature);
+  };
+
+  const handleSaveTownFeatureTodo = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!townViewMuni || !selectedTownFeature || townActionBusy) return;
+
+    const rawName = String(selectedTownFeature.properties?.name ?? '').trim();
+    if (!rawName) return;
+    const todoTitle = rawName.startsWith(townViewMuni.name)
+      ? rawName
+      : `${townViewMuni.name}${rawName}`;
+
+    const targetCol =
+      effectiveColumns.find((c) => c.id === townTodoColumnId) ??
+      effectiveColumns[0];
+    const nextCompleted = targetCol ? targetCol.isDone : false;
+    const nextColumnId = targetCol?.id ?? 'todo';
+    const trimmedMemo = townTodoMemo.trim().slice(0, 1000);
+    const existingTodo = findTownTodo(selectedTownFeature, townViewMuni.name);
+
+    setTownActionBusy(true);
+    setTownNotice(null);
+    setTownError(null);
+    try {
+      let nextTodos: TodoItem[];
+      let createdTodoId: string | null = null;
+
+      if (existingTodo) {
+        nextTodos = todos.map((t) =>
+          t.id === existingTodo.id
+            ? {
+                ...t,
+                completed: nextCompleted,
+                memo: trimmedMemo,
+                completedBy: nextCompleted
+                  ? t.completedBy ?? activeUserSnapshot
+                  : null,
+                kanbanColumnId: nextColumnId,
+              }
+            : t
+        );
+      } else {
+        createdTodoId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `town-${Date.now()}`;
+        nextTodos = [
+          ...todos,
+          {
+            id: createdTodoId,
+            title: todoTitle,
+            completed: nextCompleted,
+            memo: trimmedMemo,
+            completedBy: nextCompleted ? activeUserSnapshot : null,
+            kanbanColumnId: nextColumnId,
+            kanbanOrder: todos.length,
+          },
+        ];
+      }
+
+      await onSaveArea(area.code, {
+        updatedAt: record?.updatedAt || getLocalDateTimeInputValue(),
+        memo: record?.memo ?? '',
+        color: record?.color ?? null,
+        isTarget: record?.isTarget ?? false,
+        targetDate: record?.targetDate ?? null,
+        manualCompleted: record?.manualCompleted ?? false,
+        updatedBy: record?.updatedBy ?? activeUserSnapshot,
+        todos: nextTodos.map((t) => ({
+          id: t.id,
+          title: t.title,
+          completed: t.completed,
+          memo: t.memo,
+          completedBy: t.completed ? t.completedBy ?? null : null,
+          kanbanColumnId: t.kanbanColumnId,
+          kanbanOrder: t.kanbanOrder,
+        })),
+      });
+
+      if (createdTodoId && projectId && townActiveLayerId) {
+        const updatedFeature: GisFeature = {
+          ...selectedTownFeature,
+          properties: {
+            ...selectedTownFeature.properties,
+            todoId: createdTodoId,
+          },
+        };
+        try {
+          const updatedProj = await upsertGisLayerFeature(
+            projectId,
+            townActiveLayerId,
+            updatedFeature
+          );
+          onProjectUpdated?.(updatedProj);
+          setTownFeatures((prev) =>
+            prev.map((f) => (f.id === updatedFeature.id ? updatedFeature : f))
+          );
+        } catch {
+          // 個別地物への todoId 紐付け失敗は ToDo 保存成功を妨げない
+        }
+      }
+
+      setTownNotice(
+        existingTodo
+          ? `「${existingTodo.title}」を更新しました`
+          : `「${todoTitle}」をToDoに追加しました`
+      );
+      setSelectedTownFeature(null);
+    } catch (err) {
+      setTownError(
+        err instanceof Error ? err.message : 'ToDoの保存に失敗しました'
+      );
+    } finally {
+      setTownActionBusy(false);
+    }
+  };
+
+  const handleImportTownGisLayer = async () => {
+    if (!projectId || !townViewMuni || townFeatures.length === 0 || townActionBusy) {
+      return;
+    }
+    setTownActionBusy(true);
+    setTownNotice(null);
+    try {
+      const updated = await createGisLayer(projectId, {
+        name: `${area.name}${townViewMuni.name}（町丁目）`,
+        color: effectiveColor,
+        opacity: 0.65,
+        visible: true,
+        showLabels: true,
+        labelProperty: 'name',
+        todoSyncEnabled: true,
+        todoMatchProperty: 'name',
+        features: townFeatures,
+      });
+      const createdLayer = updated.gisLayers[updated.gisLayers.length - 1];
+      if (createdLayer) {
+        setTownActiveLayerId(createdLayer.id);
+      }
+      onProjectUpdated?.(updated);
+      setTownNotice('街区GISレイヤーとして取り込みました');
+    } catch (err) {
+      setTownError(
+        err instanceof Error ? err.message : 'GISレイヤーの取り込みに失敗しました'
+      );
+    } finally {
+      setTownActionBusy(false);
+    }
+  };
+
+  const effectiveColor = record?.color ?? accentColor;
+  const doneCount = todos.filter((t) => t.completed).length;
+
+  const handleClickMunicipalityCode = (muniCode: string) => {
+    const muni = activeView?.municipalities.find((m) => m.code === muniCode);
+    if (!muni) {
+      return;
+    }
+    const matchedTownLayers = townLayersByMuniName.get(muni.name) ?? [];
+    if (matchedTownLayers.length > 0) {
+      openTownMapFromLayers(muni, matchedTownLayers);
+      return;
+    }
+    openMunicipalitySubDialog(muni);
   };
 
   const selectedTodo = selectedMuni ? todoByTitle.get(selectedMuni.name) : undefined;
@@ -253,6 +785,11 @@ export function MunicipalityMapDialog({
             completed: editCompleted,
             memo: editComment.trim().slice(0, 1000),
             completedBy: editCompleted ? activeUserSnapshot : null,
+            kanbanColumnId: resolveKanbanColumnId(
+              effectiveColumns,
+              editCompleted,
+              t.kanbanColumnId
+            ),
           }
         : t
     );
@@ -260,6 +797,9 @@ export function MunicipalityMapDialog({
     await onSaveArea(area.code, {
       updatedAt: getLocalDateTimeInputValue(),
       memo: record?.memo ?? '',
+      color: record?.color ?? null,
+      isTarget: record?.isTarget ?? false,
+      targetDate: record?.targetDate ?? null,
       manualCompleted: false,
       updatedBy: activeUserSnapshot,
       todos: nextTodos.map((t) => ({
@@ -268,6 +808,8 @@ export function MunicipalityMapDialog({
         completed: t.completed,
         memo: t.memo,
         completedBy: t.completed ? t.completedBy ?? null : null,
+        kanbanColumnId: t.kanbanColumnId,
+        kanbanOrder: t.kanbanOrder,
       })),
     });
     setSelectedMuni(null);
@@ -343,8 +885,494 @@ export function MunicipalityMapDialog({
 
         {/* Map Canvas */}
         <div className="relative flex-1 overflow-hidden bg-sky-50/40">
+          {townViewMuni ? (
+            <div className="flex h-full flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTownViewMuni(null);
+                      setTownActiveLayerId(null);
+                      setTownFeatures([]);
+                      setSelectedTownFeature(null);
+                      setHoveredTownFeature(null);
+                      setTownError(null);
+                      setTownNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    市区町村マップへ戻る
+                  </button>
+                  <span className="text-sm font-bold text-slate-900">
+                    {area.name} {townViewMuni.name} 街区（町丁目）マップ
+                  </span>
+                  {townFeatures.length > 0 && (
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                      {townFeatures.length} 区域
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={townActionBusy}
+                    onClick={() => openMunicipalitySubDialog(townViewMuni)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    {townViewMuni.name}のToDo編集
+                  </button>
+                  {projectId && townFeatures.length > 0 && (
+                    townActiveLayerId ? (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-700">
+                        <Layers className="h-3.5 w-3.5" />
+                        GIS取込済み
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={townActionBusy}
+                        onClick={() => void handleImportTownGisLayer()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        GISレイヤーとして取り込む
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {townError && (
+                <div className="mx-4 mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {townError}
+                </div>
+              )}
+              {townNotice && (
+                <div className="mx-4 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700">
+                  {townNotice}
+                </div>
+              )}
+
+              <div className="relative flex-1 overflow-hidden">
+                {/* Town Map Zoom Controls */}
+                {!townLoading && townProjection && townFeatures.length > 0 && (
+                  <div className="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur-sm">
+                    <button
+                      type="button"
+                      onClick={() => setShowTownLabels((prev) => !prev)}
+                      title="町丁目名ラベル表示切替"
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
+                        showTownLabels
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Tag className="h-3.5 w-3.5" />
+                      ラベル
+                    </button>
+                    <div className="mx-0.5 h-4 w-px bg-slate-200" />
+                    <button
+                      type="button"
+                      onClick={townViewport.handleZoomIn}
+                      disabled={townViewport.zoom >= townViewport.maxZoom}
+                      title="拡大"
+                      className="rounded-lg p-1.5 text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-35"
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={townViewport.handleZoomOut}
+                      disabled={townViewport.zoom <= townViewport.minZoom}
+                      title="縮小"
+                      className="rounded-lg p-1.5 text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-35"
+                    >
+                      <Minus className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={townViewport.handleResetView}
+                      disabled={
+                        townViewport.zoom === townViewport.minZoom &&
+                        townViewport.pan.x === 0 &&
+                        townViewport.pan.y === 0
+                      }
+                      title="リセット"
+                      className="rounded-lg p-1.5 text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-35"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="px-1.5 text-[11px] font-medium text-slate-500">
+                      {Math.round(townViewport.zoom * 100)}%
+                    </span>
+                  </div>
+                )}
+
+                {townLoading ? (
+                  <div className="flex h-full items-center justify-center text-sm text-slate-500">
+                    住所LODから町丁目ポリゴンを取得中...
+                  </div>
+                ) : townProjection && townFeatures.length > 0 ? (
+                  <div
+                    className={`flex h-full w-full select-none items-center justify-center overflow-hidden p-4 ${
+                      townViewport.isDragging ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                    onWheel={townViewport.handleWheel}
+                    onPointerDown={townViewport.handlePointerDown}
+                    onPointerMove={townViewport.handlePointerMove}
+                    onPointerUp={() => townViewport.endDrag()}
+                    onPointerLeave={() => {
+                      townViewport.endDrag();
+                      setHoveredTownFeature(null);
+                      setTooltipPos(null);
+                    }}
+                  >
+                    <div
+                      className="flex h-full w-full items-center justify-center"
+                      style={{
+                        transform: `translate(${townViewport.pan.x}px, ${townViewport.pan.y}px) scale(${townViewport.zoom})`,
+                        transformOrigin: 'center center',
+                        transition: townViewport.isDragging
+                          ? 'none'
+                          : 'transform 120ms ease-out',
+                      }}
+                    >
+                      <svg
+                        viewBox={townProjection.viewBox}
+                        className="h-full max-h-full w-full max-w-full select-none"
+                      >
+                        {townPrefBgTransform && surroundingPrefShapes.length > 0 && (
+                          <g
+                            aria-hidden="true"
+                            className="pointer-events-none"
+                            transform={`translate(${townPrefBgTransform.translateX}, ${townPrefBgTransform.translateY}) scale(${townPrefBgTransform.scale})`}
+                          >
+                            {surroundingPrefShapes.flatMap((pref) =>
+                              pref.paths.map((d, idx) => (
+                                <path
+                                  key={`town-bg-pref-${pref.code}-${idx}`}
+                                  d={d}
+                                  fill="#e2e8f0"
+                                  fillOpacity={0.5}
+                                  stroke="#cbd5e1"
+                                  strokeWidth={0.7}
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              ))
+                            )}
+                          </g>
+                        )}
+
+                        {townMuniBgTransform && activeView && (
+                          <g
+                            aria-hidden="true"
+                            className="pointer-events-none"
+                            transform={`translate(${townMuniBgTransform.translateX}, ${townMuniBgTransform.translateY}) scale(${townMuniBgTransform.scale})`}
+                          >
+                            {activeView.neutralPaths.map((d, idx) => (
+                              <path
+                                key={`town-bg-neutral-${idx}`}
+                                d={d}
+                                fill="#e2e8f0"
+                                fillOpacity={0.55}
+                                stroke="#cbd5e1"
+                                strokeWidth={0.6}
+                                vectorEffect="non-scaling-stroke"
+                              />
+                            ))}
+                            {activeView.municipalities
+                              .filter((m) => m.code !== townViewMuni.code)
+                              .map((m) => (
+                                <g
+                                  key={`town-bg-muni-${m.code}`}
+                                  fill="#e2e8f0"
+                                  fillOpacity={0.6}
+                                  stroke="#94a3b8"
+                                  strokeWidth={0.8}
+                                  strokeLinejoin="round"
+                                >
+                                  {m.paths.map((d, idx) => (
+                                    <path
+                                      key={`town-bg-muni-${m.code}-${idx}`}
+                                      d={d}
+                                      fillRule="evenodd"
+                                      vectorEffect="non-scaling-stroke"
+                                    />
+                                  ))}
+                                </g>
+                              ))}
+                          </g>
+                        )}
+
+                        {townFeatures.map((feat) => {
+                          const svgGeom = projectFeatureToSvg(
+                            feat,
+                            townProjection.projector
+                          );
+                          if (!svgGeom) return null;
+                          const matchedTodo = findTownTodo(
+                            feat,
+                            townViewMuni.name
+                          );
+                          const isHovered = hoveredTownFeature?.id === feat.id;
+
+                          let fill = isHovered ? '#dbeafe' : '#f1f5f9';
+                          let fillOpacity = 1;
+                          if (matchedTodo) {
+                            const matchesFilter =
+                              shouldShowGisFeatureForKanbanFilter(
+                                { todoSyncEnabled: true },
+                                [matchedTodo],
+                                effectiveColumns,
+                                selectedKanbanColumnIds
+                              );
+                            if (matchesFilter) {
+                              const kanbanColor =
+                                resolveKanbanColorForMatchedTodos(
+                                  [matchedTodo],
+                                  effectiveColumns
+                                );
+                              fill =
+                                kanbanColor ??
+                                (matchedTodo.completed
+                                  ? effectiveColor
+                                  : '#fef3c7');
+                              fillOpacity = isHovered ? 0.85 : 0.72;
+                            } else {
+                              fill = '#f8fafc';
+                              fillOpacity = 0.45;
+                            }
+                          } else if (
+                            selectedKanbanColumnIds &&
+                            selectedKanbanColumnIds.size > 0
+                          ) {
+                            fill = '#f8fafc';
+                            fillOpacity = 0.45;
+                          }
+
+                          return (
+                            <g
+                              key={feat.id}
+                              className="cursor-pointer transition-colors"
+                              onClick={() =>
+                                townViewport.wrapClick((featureId) => {
+                                  const found = townFeatures.find(
+                                    (f) => f.id === featureId
+                                  );
+                                  if (found) {
+                                    handleOpenTownFeatureDialog(found);
+                                  }
+                                }, feat.id)
+                              }
+                              onMouseEnter={(e) => {
+                                setHoveredTownFeature(feat);
+                                setTooltipPos({ x: e.clientX, y: e.clientY });
+                              }}
+                              onMouseMove={(e) => {
+                                setHoveredTownFeature(feat);
+                                setTooltipPos({ x: e.clientX, y: e.clientY });
+                              }}
+                              onMouseLeave={() => {
+                                setHoveredTownFeature(null);
+                                setTooltipPos(null);
+                              }}
+                            >
+                              {svgGeom.polygonPaths.map((d, idx) => (
+                                <path
+                                  key={`${feat.id}-${idx}`}
+                                  d={d}
+                                  fill={fill}
+                                  fillOpacity={fillOpacity}
+                                  stroke={
+                                    isHovered
+                                      ? '#0f172a'
+                                      : matchedTodo
+                                      ? '#334155'
+                                      : '#64748b'
+                                  }
+                                  strokeWidth={isHovered ? 1.8 : 0.8}
+                                  fillRule="evenodd"
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              ))}
+                            </g>
+                          );
+                        })}
+
+                        {showTownLabels &&
+                          townSurroundingPrefLabels.map((lbl) => {
+                            const fontSize =
+                              11.5 / Math.sqrt(Math.max(1, townViewport.zoom));
+                            return (
+                              <text
+                                key={`town-bg-pref-label-${lbl.code}`}
+                                x={lbl.x}
+                                y={lbl.y}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                fontSize={fontSize}
+                                fontWeight={700}
+                                fill="#475569"
+                                fillOpacity={0.85}
+                                stroke="#ffffff"
+                                strokeWidth={fontSize * 0.28}
+                                strokeLinejoin="round"
+                                paintOrder="stroke"
+                                className="pointer-events-none select-none"
+                              >
+                                {lbl.name}
+                              </text>
+                            );
+                          })}
+
+                        {showTownLabels &&
+                          townSurroundingMuniLabels.map((lbl) => {
+                            const fontSize =
+                              10 / Math.sqrt(Math.max(1, townViewport.zoom));
+                            return (
+                              <text
+                                key={`town-bg-muni-label-${lbl.code}`}
+                                x={lbl.x}
+                                y={lbl.y}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                fontSize={fontSize}
+                                fontWeight={600}
+                                fill="#64748b"
+                                stroke="#ffffff"
+                                strokeWidth={fontSize * 0.28}
+                                strokeLinejoin="round"
+                                paintOrder="stroke"
+                                className="pointer-events-none select-none"
+                              >
+                                {lbl.name}
+                              </text>
+                            );
+                          })}
+
+                        {showTownLabels &&
+                          townFeatures.map((feat) => {
+                            const svgGeom = projectFeatureToSvg(
+                              feat,
+                              townProjection.projector
+                            );
+                            const label = String(feat.properties?.name ?? '').trim();
+                            if (!svgGeom.labelPoint || !label) return null;
+                            const [lx, ly] = svgGeom.labelPoint;
+                            const fontSize =
+                              8.5 / Math.sqrt(Math.max(1, townViewport.zoom));
+                            return (
+                              <text
+                                key={`town-label-${feat.id}`}
+                                x={lx}
+                                y={ly}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                fontSize={fontSize}
+                                fontWeight={600}
+                                fill="#0f172a"
+                                stroke="#ffffff"
+                                strokeWidth={fontSize * 0.28}
+                                strokeLinejoin="round"
+                                paintOrder="stroke"
+                                className="pointer-events-none select-none"
+                              >
+                                {label}
+                              </text>
+                            );
+                          })}
+
+                        {townOverlayGisLayers.length > 0 && (
+                          <GisOverlayLayer
+                            layers={townOverlayGisLayers}
+                            projector={townProjection.projector}
+                            records={
+                              allRecords ??
+                              (record ? { [record.areaCode]: record } : {})
+                            }
+                            kanbanColumns={kanbanColumns}
+                            selectedKanbanColumnIds={selectedKanbanColumnIds}
+                            restrictAreaCode={area.code}
+                            zoom={townViewport.zoom}
+                            baseStrokeWidth={1.6}
+                            basePointRadius={5}
+                            baseFontSize={9}
+                            selectedFeatureKey={selectedGisFeatureKey}
+                            onSelectFeature={onSelectGisFeature}
+                          />
+                        )}
+                      </svg>
+                    </div>
+                  </div>
+                ) : null}
+
+                {hoveredTownFeature && !selectedTownFeature && (
+                  <div
+                    className="pointer-events-none fixed z-50 max-w-xs rounded-lg border border-slate-200 bg-white/95 px-3 py-2 text-xs shadow-lg backdrop-blur-sm"
+                    style={
+                      tooltipPos
+                        ? { left: tooltipPos.x + 14, top: tooltipPos.y + 14 }
+                        : { left: 16, bottom: 16 }
+                    }
+                  >
+                    {(() => {
+                      const rawName = String(
+                        hoveredTownFeature.properties?.name ?? ''
+                      );
+                      const matched = findTownTodo(
+                        hoveredTownFeature,
+                        townViewMuni.name
+                      );
+                      const matchedCol = matched
+                        ? effectiveColumns.find(
+                            (c) =>
+                              c.id ===
+                              resolveKanbanColumnId(
+                                effectiveColumns,
+                                matched.completed,
+                                matched.kanbanColumnId
+                              )
+                          )
+                        : null;
+                      return (
+                        <>
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900">
+                              {rawName}
+                            </span>
+                            {matched && matchedCol ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                                <span
+                                  className="h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: matchedCol.color }}
+                                />
+                                {matchedCol.name}
+                              </span>
+                            ) : (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                                ToDo未登録（クリックで追加）
+                              </span>
+                            )}
+                          </div>
+                          {matched?.memo.trim() && (
+                            <p className="mt-1 whitespace-pre-wrap break-words text-slate-600">
+                              {matched.memo}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+
           {/* Mainland / Islands View Switcher */}
-          {mapData?.views && mapData.views.length > 0 && (
+          {!townViewMuni && mapData?.views && mapData.views.length > 0 && (
             <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-sm backdrop-blur-sm">
               {mapData.views.map((view) => {
                 const isActive = activeView?.id === view.id;
@@ -372,7 +1400,9 @@ export function MunicipalityMapDialog({
           )}
 
           {/* Zoom Controls */}
-          <div className="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur-sm">
+          {!townViewMuni && (
+            <>
+              <div className="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur-sm">
             {onOpenGisPanel && (
               <>
                 <button
@@ -495,6 +1525,28 @@ export function MunicipalityMapDialog({
                   className="h-full w-full"
                   aria-label={`${area.name} 市区町村ポリゴンマップ`}
                 >
+                  {prefBgTransform && surroundingPrefShapes.length > 0 && (
+                    <g
+                      aria-hidden="true"
+                      className="pointer-events-none"
+                      transform={`translate(${prefBgTransform.translateX}, ${prefBgTransform.translateY}) scale(${prefBgTransform.scale})`}
+                    >
+                      {surroundingPrefShapes.flatMap((pref) =>
+                        pref.paths.map((d, idx) => (
+                          <path
+                            key={`bg-pref-${pref.code}-${idx}`}
+                            d={d}
+                            fill="#e2e8f0"
+                            fillOpacity={0.65}
+                            stroke="#cbd5e1"
+                            strokeWidth={0.7}
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        ))
+                      )}
+                    </g>
+                  )}
+
                   {activeView.neutralPaths.map((d, idx) => (
                     <path
                       key={`neutral-${idx}`}
@@ -520,13 +1572,22 @@ export function MunicipalityMapDialog({
                       ? '#ffffff'
                       : '#f1f5f9';
 
+                    const hasTownLayers = townLayersByMuniName.has(muni.name);
                     const stroke = isHovered
                       ? '#0f172a'
+                      : hasTownLayers
+                      ? '#2563eb'
                       : isRegistered
                       ? '#334155'
                       : '#94a3b8';
 
-                    const strokeWidth = isHovered ? 1.8 : isRegistered ? 1.0 : 0.7;
+                    const strokeWidth = isHovered
+                      ? 1.8
+                      : hasTownLayers
+                      ? 1.4
+                      : isRegistered
+                      ? 1.0
+                      : 0.7;
 
                     return (
                       <g
@@ -565,6 +1626,30 @@ export function MunicipalityMapDialog({
                   })}
 
                   {showLabels &&
+                    surroundingPrefLabels.map((lbl) => {
+                      const fontSize = Math.max(3, 12 / Math.pow(zoom, 0.7));
+                      return (
+                        <text
+                          key={`bg-pref-label-${lbl.code}`}
+                          x={lbl.x}
+                          y={lbl.y}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize={fontSize}
+                          fontWeight={600}
+                          fill="#64748b"
+                          stroke="#ffffff"
+                          strokeWidth={fontSize * 0.28}
+                          strokeLinejoin="round"
+                          paintOrder="stroke"
+                          className="pointer-events-none select-none"
+                        >
+                          {lbl.name}
+                        </text>
+                      );
+                    })}
+
+                  {showLabels &&
                     activeView.municipalities.map((muni) => {
                       const todo = todoByTitle.get(muni.name);
                       const isDone = Boolean(todo?.completed);
@@ -600,9 +1685,9 @@ export function MunicipalityMapDialog({
                       );
                     })}
 
-                  {gisLayers.length > 0 && activeView.projection && (
+                  {nonTownGisLayers.length > 0 && activeView.projection && (
                     <GisOverlayLayer
-                      layers={gisLayers}
+                      layers={nonTownGisLayers}
                       projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
                       records={allRecords ?? (record ? { [record.areaCode]: record } : {})}
                       kanbanColumns={kanbanColumns}
@@ -620,6 +1705,8 @@ export function MunicipalityMapDialog({
               </div>
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* Hover Tooltip */}
@@ -633,6 +1720,11 @@ export function MunicipalityMapDialog({
           >
             <div className="flex items-center gap-2">
               <span className="font-bold text-slate-900">{hoveredMuni.name}</span>
+              {townLayersByMuniName.has(hoveredMuni.name) && (
+                <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+                  街区地図あり（クリックで開く）
+                </span>
+              )}
               {hoveredTodo ? (
                 hoveredTodo.completed ? (
                   <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
@@ -794,23 +1886,34 @@ export function MunicipalityMapDialog({
                     />
                   </div>
 
-                  <div className="flex justify-end gap-2 pt-1">
+                  <div className="mt-4 flex flex-wrap justify-between gap-2 pt-1">
                     <button
                       type="button"
                       disabled={isSubmitting}
-                      onClick={() => setSelectedMuni(null)}
-                      className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      onClick={() => void handleOpenTownMap(selectedMuni)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                     >
-                      キャンセル
+                      <MapPin className="h-3.5 w-3.5" />
+                      町丁目マップを開く
                     </button>
-                    <button
-                      type="submit"
-                      disabled={isSubmitting}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-                    >
-                      <Check className="h-4 w-4" />
-                      {isSubmitting ? '保存中...' : '保存'}
-                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => setSelectedMuni(null)}
+                        className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        キャンセル
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmitting}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <Check className="h-4 w-4" />
+                        {isSubmitting ? '保存中...' : '保存'}
+                      </button>
+                    </div>
                   </div>
                 </form>
               ) : (
@@ -818,7 +1921,16 @@ export function MunicipalityMapDialog({
                   <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-600">
                     「{selectedMuni.name}」は{area.name}のToDoリストに登録されていないため、ここでは操作できません（読み取り専用）。
                   </p>
-                  <div className="flex flex-wrap justify-end gap-2">
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenTownMap(selectedMuni)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      町丁目マップを開く
+                    </button>
+                    <div className="flex flex-wrap justify-end gap-2">
                     {onOpenAreaSettings && (
                       <button
                         type="button"
@@ -839,9 +1951,135 @@ export function MunicipalityMapDialog({
                     >
                       閉じる
                     </button>
+                    </div>
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Town Block Feature Click Sub-Dialog */}
+        {selectedTownFeature && townViewMuni && (
+          <div
+            className="absolute inset-0 z-40 flex items-center justify-center bg-slate-900/35 p-4"
+            onClick={() => {
+              if (!townActionBusy) {
+                setSelectedTownFeature(null);
+              }
+            }}
+          >
+            <div
+              className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {(() => {
+                const rawName = String(
+                  selectedTownFeature.properties?.name ?? ''
+                ).trim();
+                const fullTitle = rawName.startsWith(townViewMuni.name)
+                  ? rawName
+                  : `${townViewMuni.name}${rawName}`;
+                const existingTodo = findTownTodo(
+                  selectedTownFeature,
+                  townViewMuni.name
+                );
+
+                return (
+                  <>
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          {fullTitle}
+                        </h3>
+                        <p className="text-xs text-slate-400">
+                          {area.name} {townViewMuni.name} ／{' '}
+                          {existingTodo ? '登録済みToDoを編集' : '新規ToDoを追加'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={townActionBusy}
+                        onClick={() => setSelectedTownFeature(null)}
+                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                        aria-label="閉じる"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <form
+                      onSubmit={(e) => void handleSaveTownFeatureTodo(e)}
+                      className="mt-4 space-y-4"
+                    >
+                      <div>
+                        <label
+                          htmlFor="town-todo-column"
+                          className="mb-1.5 block text-xs font-semibold text-slate-700"
+                        >
+                          ステータス（カンバン列）
+                        </label>
+                        <select
+                          id="town-todo-column"
+                          value={townTodoColumnId}
+                          onChange={(e) => setTownTodoColumnId(e.target.value)}
+                          disabled={townActionBusy}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                        >
+                          {effectiveColumns.map((col) => (
+                            <option key={col.id} value={col.id}>
+                              {col.name}
+                              {col.isDone ? '（完了）' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="town-todo-memo"
+                          className="mb-1.5 block text-xs font-semibold text-slate-700"
+                        >
+                          メモ・コメント
+                        </label>
+                        <textarea
+                          id="town-todo-memo"
+                          rows={3}
+                          maxLength={1000}
+                          value={townTodoMemo}
+                          onChange={(e) => setTownTodoMemo(e.target.value)}
+                          disabled={townActionBusy}
+                          placeholder="メモを入力..."
+                          className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                        />
+                      </div>
+
+                      <div className="flex justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={townActionBusy}
+                          onClick={() => setSelectedTownFeature(null)}
+                          className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          キャンセル
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={townActionBusy}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          {townActionBusy
+                            ? '保存中...'
+                            : existingTodo
+                            ? '更新する'
+                            : 'ToDoに追加'}
+                        </button>
+                      </div>
+                    </form>
+                  </>
+                );
+              })()}
             </div>
           </div>
         )}

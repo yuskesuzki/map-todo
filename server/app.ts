@@ -65,6 +65,10 @@ import {
   listUsers,
   updateUser,
 } from './usersDb.ts';
+import {
+  fetchMunicipalityTownBlocks,
+  type LoaFetchFn,
+} from './loaService.ts';
 
 const AREA_CODE_PATTERN = /^[A-Za-z0-9_-]{1,16}$/;
 
@@ -502,7 +506,7 @@ async function handleDeleteArea(
 
 export function createApp(
   dataDir: string = getDefaultDataDir(),
-  options: { apiToken?: string } = {}
+  options: { apiToken?: string; loaFetcher?: LoaFetchFn } = {}
 ): Hono {
   const app = new Hono();
   const configuredToken = options.apiToken ?? process.env.API_TOKEN;
@@ -515,6 +519,45 @@ export function createApp(
       }
     }
     await next();
+  });
+
+  app.get('/api/loa/towns', async (c) => {
+    const prefName = c.req.query('prefName')?.trim() ?? '';
+    const muniName = c.req.query('muniName')?.trim() ?? '';
+    const forceRefresh = c.req.query('refresh') === 'true';
+
+    if (!prefName || !muniName) {
+      return c.json(
+        { error: 'prefName と muniName は必須です' },
+        400
+      );
+    }
+    if (prefName.length > 30 || muniName.length > 50) {
+      return c.json({ error: '地域名の長さが不正です' }, 400);
+    }
+
+    try {
+      const result = await fetchMunicipalityTownBlocks(
+        dataDir,
+        prefName,
+        muniName,
+        {
+          fetcher: options.loaFetcher,
+          forceRefresh,
+        }
+      );
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : '住所LODからのデータ取得に失敗しました',
+        },
+        502
+      );
+    }
   });
 
   app.get('/api/users', (c) => {

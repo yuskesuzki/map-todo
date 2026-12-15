@@ -908,6 +908,7 @@ export function ProjectMapPage() {
       />
 
       <MunicipalityMapDialog
+        projectId={project.id}
         area={muniMapArea}
         record={muniMapAreaCode ? project.records[muniMapAreaCode] : undefined}
         allRecords={project.records}
@@ -922,6 +923,7 @@ export function ProjectMapPage() {
         }
         onSelectGisFeature={setSelectedGisFeature}
         onOpenGisPanel={() => setGisPanelOpen(true)}
+        onProjectUpdated={(updated) => setProject(updated)}
         users={users}
         selectedUserId={activeUserId}
         onSelectUserId={setActiveUserId}
