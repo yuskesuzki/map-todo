@@ -21,6 +21,7 @@ import {
   type GeocodingResult,
 } from '../api/geocoder.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
+import { getFeatureLabel } from '../shared/gis.ts';
 import type { GisFeature, GisLayer, ProjectDetail } from '../shared/types.ts';
 import { OsmCoordinatePickerMap } from './OsmCoordinatePickerMap.tsx';
 
@@ -58,11 +59,13 @@ export function findTodoGisFeature(
   }
 
   for (const layer of layers) {
+    const matchKey =
+      layer.todoMatchProperty.trim() || layer.labelProperty.trim() || 'name';
     for (const feature of layer.features) {
-      if (
-        trimmedTitle &&
-        String(feature.properties?.name ?? '').trim() === trimmedTitle
-      ) {
+      if (!trimmedTitle) continue;
+      const featureLabel = getFeatureLabel(feature, matchKey);
+      const propName = String(feature.properties?.name ?? '').trim();
+      if (featureLabel === trimmedTitle || propName === trimmedTitle) {
         return { layer, feature };
       }
     }

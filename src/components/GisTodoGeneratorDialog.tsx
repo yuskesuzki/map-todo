@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ListTodo, Sparkles, X } from 'lucide-react';
-import { updateGisLayer, updateProject } from '../api/client.ts';
+import {
+  updateGisLayer,
+  updateProject,
+  upsertGisLayerFeature,
+} from '../api/client.ts';
 import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
 import {
   buildMergedAreaSettingsForGisTodos,
@@ -150,14 +154,16 @@ export function GisTodoGeneratorDialog({
       return;
     }
 
-    const { areaSettings, addedCount } = buildMergedAreaSettingsForGisTodos(
-      readyRows.map((r) => ({
-        areaCode: r.areaCode,
-        title: r.title,
-        memo: r.memo,
-      })),
-      project.records
-    );
+    const { areaSettings, addedCount, featureTodoLinks } =
+      buildMergedAreaSettingsForGisTodos(
+        readyRows.map((r) => ({
+          featureId: r.featureId,
+          areaCode: r.areaCode,
+          title: r.title,
+          memo: r.memo,
+        })),
+        project.records
+      );
 
     if (addedCount === 0) {
       setError('選択した項目はすべて既に同名ToDoとして登録済みです');
@@ -175,6 +181,22 @@ export function GisTodoGeneratorDialog({
         });
       } catch {
         // レイヤー連動設定の自動ON失敗はToDo作成成功を妨げない
+      }
+      const featureMap = new Map(layer.features.map((f) => [f.id, f]));
+      for (const link of featureTodoLinks) {
+        const feat = featureMap.get(link.featureId);
+        if (!feat || feat.properties?.todoId === link.todoId) continue;
+        try {
+          updated = await upsertGisLayerFeature(project.id, layer.id, {
+            ...feat,
+            properties: {
+              ...feat.properties,
+              todoId: link.todoId,
+            },
+          });
+        } catch {
+          // 個別地物へのtodoId付与失敗はToDo作成成功を妨げない
+        }
       }
       onProjectUpdated(updated);
       onClose();

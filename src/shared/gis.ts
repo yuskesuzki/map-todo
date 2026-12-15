@@ -482,6 +482,14 @@ export function buildTodoIndexByTitle(
         areaName: record.areaName,
         todo,
       });
+      const idKey = `__todoId:${todo.id}`;
+      index.set(idKey, [
+        {
+          areaCode: record.areaCode,
+          areaName: record.areaName,
+          todo,
+        },
+      ]);
     }
   }
   return index;
@@ -495,7 +503,17 @@ export function resolveGisFeatureTodoMatch(
 ): GisFeatureTodoMatch {
   const matchKey = layer.todoMatchProperty.trim() || layer.labelProperty.trim();
   const matchTitle = getFeatureLabel(feature, matchKey);
-  const allMatches = matchTitle ? todoIndex.get(matchTitle) ?? [] : [];
+  const linkedTodoId =
+    typeof feature.properties?.todoId === 'string'
+      ? feature.properties.todoId.trim()
+      : '';
+  const idMatches = linkedTodoId ? todoIndex.get(`__todoId:${linkedTodoId}`) : undefined;
+  const allMatches =
+    idMatches && idMatches.length > 0
+      ? idMatches
+      : matchTitle
+      ? todoIndex.get(matchTitle) ?? []
+      : [];
   const matchedTodos =
     restrictAreaCode && allMatches.some((m) => m.areaCode === restrictAreaCode)
       ? allMatches.filter((m) => m.areaCode === restrictAreaCode)

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
 import { createMcpServer } from '../server/mcp.ts';
 import { formatGeocodedAddress, getGeocodeLevelLabel } from '../src/api/geocoder.ts';
+import { findTodoGisFeature } from '../src/components/TodoLocationDialog.tsx';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
 import { resolveAreaByQuery } from '../src/shared/areas.ts';
 import {
@@ -2812,5 +2813,97 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       }),
     });
     expect(badRes.status).toBe(404);
+  });
+
+  it('links generated GIS ToDos to source features via todoId and custom match properties', () => {
+    const { areaSettings, addedCount, featureTodoLinks } =
+      buildMergedAreaSettingsForGisTodos(
+        [
+          {
+            featureId: 'feat-mt-1',
+            areaCode: '13',
+            title: '高尾山',
+            memo: '標高599m',
+          },
+        ],
+        {}
+      );
+    expect(addedCount).toBe(1);
+    expect(featureTodoLinks).toHaveLength(1);
+    expect(featureTodoLinks[0].featureId).toBe('feat-mt-1');
+    const generatedTodoId = featureTodoLinks[0].todoId;
+    expect(areaSettings['13'].todos?.[0].id).toBe(generatedTodoId);
+
+    // Even if ToDo title is later renamed, todoId link still matches the feature
+    const recordsAfterRename: Record<string, ProjectDetail['records'][string]> = {
+      '13': {
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: true,
+        targetDate: null,
+        color: null,
+        updatedAt: '2026-12-15T00:00:00Z',
+        memo: '',
+        todos: [
+          {
+            id: generatedTodoId,
+            title: '高尾山（更新後タイトル）',
+            completed: true,
+            memo: '',
+            kanbanColumnId: 'done',
+            kanbanOrder: 0,
+          },
+        ],
+      },
+    };
+    const todoIndex = buildTodoIndexByTitle(recordsAfterRename);
+    const linkedFeature: GisFeature = {
+      id: 'feat-mt-1',
+      geometry: { type: 'Point', coordinates: [139.2436, 35.6253] },
+      properties: { mountain: '高尾山', todoId: generatedTodoId },
+    };
+    const layer = {
+      id: 'l-mt',
+      name: '百名山',
+      color: '#ef4444',
+      opacity: 0.8,
+      visible: true,
+      showLabels: true,
+      labelProperty: 'mountain',
+      todoSyncEnabled: true,
+      completedColor: '#22c55e',
+      todoMatchProperty: 'mountain',
+      storageType: 'sqlite' as const,
+      featureCount: 1,
+      bbox: null,
+      features: [linkedFeature],
+      createdAt: '2026-12-15T00:00:00Z',
+    };
+
+    const matchById = resolveGisFeatureTodoMatch(linkedFeature, layer, todoIndex);
+    expect(matchById.status).toBe('completed');
+    expect(matchById.matchedTodos).toHaveLength(1);
+
+    const foundById = findTodoGisFeature(
+      [layer],
+      generatedTodoId,
+      '高尾山（更新後タイトル）'
+    );
+    expect(foundById?.feature.id).toBe('feat-mt-1');
+
+    // Fallback when feature has no todoId property yet but matches custom todoMatchProperty
+    const legacyFeature: GisFeature = {
+      id: 'feat-mt-legacy',
+      geometry: { type: 'Point', coordinates: [139.0, 35.8] },
+      properties: { mountain: '雲取山' },
+    };
+    const foundByCustomProp = findTodoGisFeature(
+      [{ ...layer, features: [legacyFeature] }],
+      'other-todo-id',
+      '雲取山'
+    );
+    expect(foundByCustomProp?.feature.id).toBe('feat-mt-legacy');
   });
 });

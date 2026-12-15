@@ -303,15 +303,19 @@ export async function detectAreasForGisLayer(
 }
 
 export function buildMergedAreaSettingsForGisTodos(
-  items: Array<{ areaCode: string; title: string; memo: string }>,
+  items: Array<{ areaCode: string; title: string; memo: string; featureId?: string }>,
   existingRecords: Record<string, AreaRecord>
 ): {
   areaSettings: Record<string, AreaSettingInput>;
   addedCount: number;
   skippedCount: number;
   affectedAreaCount: number;
+  featureTodoLinks: Array<{ featureId: string; todoId: string }>;
 } {
-  const grouped = new Map<string, Array<{ title: string; memo: string }>>();
+  const grouped = new Map<
+    string,
+    Array<{ title: string; memo: string; featureId?: string }>
+  >();
   for (const item of items) {
     const trimmedTitle = item.title.trim().slice(0, 200);
     if (!item.areaCode || !trimmedTitle) continue;
@@ -320,16 +324,27 @@ export function buildMergedAreaSettingsForGisTodos(
       list = [];
       grouped.set(item.areaCode, list);
     }
-    list.push({ title: trimmedTitle, memo: item.memo.trim().slice(0, 1000) });
+    list.push({
+      title: trimmedTitle,
+      memo: item.memo.trim().slice(0, 1000),
+      featureId: item.featureId,
+    });
   }
 
   const areaSettings: Record<string, AreaSettingInput> = {};
+  const featureTodoLinks: Array<{ featureId: string; todoId: string }> = [];
   let addedCount = 0;
   let skippedCount = 0;
 
   for (const [areaCode, additions] of grouped.entries()) {
     const existingTodos = existingRecords[areaCode]?.todos ?? [];
-    const seenTitles = new Set(existingTodos.map((t) => t.title.trim()));
+    const existingByTitle = new Map<string, string>();
+    for (const t of existingTodos) {
+      const key = t.title.trim();
+      if (key && !existingByTitle.has(key)) {
+        existingByTitle.set(key, t.id);
+      }
+    }
     const mergedTodos = existingTodos.map((t) => ({
       id: t.id,
       title: t.title,
@@ -338,16 +353,24 @@ export function buildMergedAreaSettingsForGisTodos(
 
     let addedForArea = 0;
     for (const add of additions) {
-      if (seenTitles.has(add.title)) {
+      const existingId = existingByTitle.get(add.title);
+      if (existingId) {
+        if (add.featureId) {
+          featureTodoLinks.push({ featureId: add.featureId, todoId: existingId });
+        }
         skippedCount++;
         continue;
       }
-      seenTitles.add(add.title);
+      const newTodoId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `gis-todo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      existingByTitle.set(add.title, newTodoId);
+      if (add.featureId) {
+        featureTodoLinks.push({ featureId: add.featureId, todoId: newTodoId });
+      }
       mergedTodos.push({
-        id:
-          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `gis-todo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: newTodoId,
         title: add.title,
         memo: add.memo,
       });
@@ -365,5 +388,6 @@ export function buildMergedAreaSettingsForGisTodos(
     addedCount,
     skippedCount,
     affectedAreaCount: Object.keys(areaSettings).length,
+    featureTodoLinks,
   };
 }
