@@ -6,6 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
 import { createMcpServer } from '../server/mcp.ts';
 import { formatGeocodedAddress, getGeocodeLevelLabel } from '../src/api/geocoder.ts';
+import {
+  buildCoordinatePickerMapStyle,
+  DEFAULT_PICKER_BASE_MAP,
+  PICKER_BASE_MAP_OPTIONS,
+  resolvePickerBaseMapId,
+} from '../src/components/OsmCoordinatePickerMap.tsx';
 import { findTodoGisFeature } from '../src/components/TodoLocationDialog.tsx';
 import {
   JAPAN_MAP_MAINLAND_PROJECTION,
@@ -3340,5 +3346,39 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(computeZoomedViewBox('0 0 800 600', 4, { x: 50, y: -25 })).toBe(
       '250 250 200 150'
     );
+  });
+
+  it('resolves coordinate picker base map ids and builds OSM/GSI styles', () => {
+    expect(resolvePickerBaseMapId(undefined)).toBe(DEFAULT_PICKER_BASE_MAP);
+    expect(resolvePickerBaseMapId('invalid-id')).toBe('osm');
+    expect(resolvePickerBaseMapId('gsi_std')).toBe('gsi_std');
+    expect(resolvePickerBaseMapId('gsi_pale')).toBe('gsi_pale');
+    expect(resolvePickerBaseMapId('gsi_seamlessphoto')).toBe('gsi_seamlessphoto');
+
+    expect(PICKER_BASE_MAP_OPTIONS.map((o) => o.id)).toEqual([
+      'osm',
+      'gsi_std',
+      'gsi_pale',
+      'gsi_seamlessphoto',
+    ]);
+
+    const stdStyle = buildCoordinatePickerMapStyle('gsi_std');
+    expect(stdStyle.sources.basemap).toMatchObject({
+      type: 'raster',
+      tiles: ['https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png'],
+      maxzoom: 18,
+    });
+
+    const paleStyle = buildCoordinatePickerMapStyle('gsi_pale');
+    expect(paleStyle.sources.basemap).toMatchObject({
+      tiles: ['https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png'],
+    });
+
+    const photoStyle = buildCoordinatePickerMapStyle('gsi_seamlessphoto');
+    expect(photoStyle.sources.basemap).toMatchObject({
+      tiles: [
+        'https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg',
+      ],
+    });
   });
 });
