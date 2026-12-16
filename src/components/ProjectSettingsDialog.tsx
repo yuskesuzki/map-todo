@@ -46,6 +46,7 @@ function extractInitialAreaSettings(
           title: todo.title,
           memo: todo.memo ?? '',
           completed: todo.completed,
+          targetDate: todo.targetDate ?? null,
         })),
       };
     }

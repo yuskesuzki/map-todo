@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  AlertTriangle,
   Building2,
   Calendar,
   Check,
@@ -22,6 +23,7 @@ export interface AreaDraftTodo {
   title: string;
   memo: string;
   completed?: boolean;
+  targetDate?: string | null;
 }
 
 export interface AreaDraftSetting {
@@ -80,6 +82,7 @@ export function buildAreaSettingsPayload(
         id: todo.id,
         title: todo.title,
         memo: todo.memo,
+        ...(todo.targetDate !== undefined ? { targetDate: todo.targetDate } : {}),
       })),
     };
   }
@@ -125,12 +128,18 @@ export function AreaSettingsEditor({
     }
   }, [allAreas, initialSelectedAreaCode, selectedAreaCode]);
 
+  const [pendingTargetDateConfirm, setPendingTargetDateConfirm] = useState<{
+    nextTargetDate: string | null;
+    count: number;
+  } | null>(null);
+
   useEffect(() => {
     setNewTodoTitle('');
     setNewTodoMemo('');
     setTodoSearch('');
     setMuniSearch('');
     setShowAllMunis(false);
+    setPendingTargetDateConfirm(null);
   }, [selectedAreaCode]);
 
   const configuredCount = useMemo(
@@ -312,6 +321,38 @@ export function AreaSettingsEditor({
 
   const effectiveColor = currentSetting.color ?? baseColor;
   const hasCurrentConfig = isAreaSettingConfigured(currentSetting);
+  const handleChangeAreaTargetDate = (nextDate: string | null) => {
+    if (nextDate === currentSetting.targetDate) return;
+    const configuredTodoCount = currentSetting.todos.filter((t) =>
+      Boolean(t.targetDate)
+    ).length;
+    if (configuredTodoCount > 0) {
+      setPendingTargetDateConfirm({
+        nextTargetDate: nextDate,
+        count: configuredTodoCount,
+      });
+      return;
+    }
+    updateSelectedAreaSetting((prev) => ({
+      ...prev,
+      targetDate: nextDate,
+    }));
+  };
+
+  const confirmAreaTargetDateChange = () => {
+    if (!pendingTargetDateConfirm) return;
+    const { nextTargetDate } = pendingTargetDateConfirm;
+    updateSelectedAreaSetting((prev) => ({
+      ...prev,
+      targetDate: nextTargetDate,
+      todos: prev.todos.map((t) => ({
+        ...t,
+        targetDate: nextTargetDate,
+      })),
+    }));
+    setPendingTargetDateConfirm(null);
+  };
+
   const currentDiffDays = currentSetting.targetDate
     ? getDaysUntilTargetDate(currentSetting.targetDate)
     : null;
@@ -539,22 +580,16 @@ export function AreaSettingsEditor({
                     type="date"
                     value={currentSetting.targetDate ?? ''}
                     onChange={(e) =>
-                      updateSelectedAreaSetting((prev) => ({
-                        ...prev,
-                        targetDate: e.target.value ? e.target.value : null,
-                      }))
+                      handleChangeAreaTargetDate(
+                        e.target.value ? e.target.value : null
+                      )
                     }
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-slate-500 focus:outline-none"
                   />
                   {currentSetting.targetDate && (
                     <button
                       type="button"
-                      onClick={() =>
-                        updateSelectedAreaSetting((prev) => ({
-                          ...prev,
-                          targetDate: null,
-                        }))
-                      }
+                      onClick={() => handleChangeAreaTargetDate(null)}
                       className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                     >
                       クリア
@@ -869,6 +904,54 @@ export function AreaSettingsEditor({
           </div>
         )}
       </div>
+
+      {pendingTargetDateConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={() => setPendingTargetDateConfirm(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {pendingTargetDateConfirm.nextTargetDate
+                    ? 'ToDoの目標完了日も上書きされます'
+                    : 'ToDoの目標完了日も消去されます'}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                  このエリア内の {pendingTargetDateConfirm.count} 件の ToDo に個別の目標完了日が設定されています。
+                  {pendingTargetDateConfirm.nextTargetDate
+                    ? `エリア全体の目標日を設定すると、これらの ToDo の目標完了日も「${pendingTargetDateConfirm.nextTargetDate}」で上書きされます。`
+                    : 'エリア全体の目標日をクリアすると、これらの ToDo に設定済みの目標完了日も消去されます。'}
+                  よろしいですか？
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingTargetDateConfirm(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={confirmAreaTargetDateChange}
+                className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-amber-700"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

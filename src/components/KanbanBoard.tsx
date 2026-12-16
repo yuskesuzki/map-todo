@@ -24,9 +24,14 @@ import {
   Plus,
   Search,
   Target,
+  Trash2,
   X,
 } from 'lucide-react';
-import { moveKanbanTodo, saveAreaRecord } from '../api/client.ts';
+import {
+  bulkDeleteProjectTodos,
+  moveKanbanTodo,
+  saveAreaRecord,
+} from '../api/client.ts';
 import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import { resolveKanbanColumnId } from '../shared/kanban.ts';
@@ -83,10 +88,17 @@ export function KanbanBoard({
   const [newTodoAreaCode, setNewTodoAreaCode] = useState<string>('');
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTodoMemo, setNewTodoMemo] = useState('');
+  const [newTodoTargetDate, setNewTodoTargetDate] = useState('');
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
+  const [deleteConfirmState, setDeleteConfirmState] = useState<
+    | { mode: 'selected'; todoIds: string[] }
+    | { mode: 'all'; count: number }
+    | null
+  >(null);
+  const [deletingTodos, setDeletingTodos] = useState(false);
 
   // 複数選択・ラバーバンド選択
   const [selectedTodoIds, setSelectedTodoIds] = useState<Set<string>>(new Set());
@@ -176,7 +188,7 @@ export function KanbanBoard({
             areaName: record.areaName,
             areaColor: record.color,
             isTarget: record.isTarget,
-            targetDate: record.targetDate,
+            targetDate: todo.targetDate ?? record.targetDate,
           });
         }
       }
@@ -514,6 +526,7 @@ export function KanbanBoard({
     setAddingColumnId(columnId);
     setNewTodoTitle('');
     setNewTodoMemo('');
+    setNewTodoTargetDate('');
     if (!newTodoAreaCode) {
       const defaultArea =
         areaFilter !== 'all'
@@ -551,6 +564,7 @@ export function KanbanBoard({
             title: t.title,
             completed: t.completed,
             memo: t.memo,
+            targetDate: t.targetDate ?? null,
             completedBy: t.completedBy ?? null,
             kanbanColumnId: t.kanbanColumnId,
             kanbanOrder: t.kanbanOrder,
@@ -559,6 +573,7 @@ export function KanbanBoard({
             title: newTodoTitle.trim(),
             completed: targetCol.isDone,
             memo: newTodoMemo.trim(),
+            targetDate: newTodoTargetDate ? newTodoTargetDate : null,
             completedBy: targetCol.isDone ? activeUserSnapshot : null,
             kanbanColumnId: targetCol.id,
           },
@@ -568,6 +583,7 @@ export function KanbanBoard({
       setAddingColumnId(null);
       setNewTodoTitle('');
       setNewTodoMemo('');
+      setNewTodoTargetDate('');
     } catch (err) {
       setBoardError(
         err instanceof Error ? err.message : 'ToDoの追加に失敗しました'
@@ -580,6 +596,7 @@ export function KanbanBoard({
   const handleEditTodoSave = async (values: {
     title: string;
     memo: string;
+    targetDate: string | null;
     kanbanColumnId: string;
   }) => {
     if (!editingItem) return;
@@ -603,6 +620,7 @@ export function KanbanBoard({
             title: t.title,
             completed: t.completed,
             memo: t.memo,
+            targetDate: t.targetDate ?? null,
             completedBy: t.completedBy ?? null,
             kanbanColumnId: t.kanbanColumnId,
             kanbanOrder: t.kanbanOrder,
@@ -613,6 +631,7 @@ export function KanbanBoard({
           title: values.title,
           completed: nextCompleted,
           memo: values.memo,
+          targetDate: values.targetDate,
           completedBy: nextCompleted
             ? t.completedBy ?? activeUserSnapshot
             : null,
@@ -644,12 +663,47 @@ export function KanbanBoard({
           title: t.title,
           completed: t.completed,
           memo: t.memo,
+          targetDate: t.targetDate ?? null,
           completedBy: t.completedBy ?? null,
           kanbanColumnId: t.kanbanColumnId,
           kanbanOrder: t.kanbanOrder,
         })),
     });
     onProjectUpdated(updated);
+  };
+
+  const executeBulkDelete = async () => {
+    if (!deleteConfirmState || deletingTodos) return;
+    setDeletingTodos(true);
+    setBoardError(null);
+    try {
+      const result = await bulkDeleteProjectTodos(
+        project.id,
+        deleteConfirmState.mode === 'all'
+          ? { deleteAll: true }
+          : { todoIds: deleteConfirmState.todoIds }
+      );
+      onProjectUpdated(result.project);
+      if (deleteConfirmState.mode === 'all') {
+        setSelectedTodoIds(new Set());
+      } else {
+        const removed = new Set(deleteConfirmState.todoIds);
+        setSelectedTodoIds((prev) => {
+          const next = new Set(prev);
+          for (const id of removed) {
+            next.delete(id);
+          }
+          return next;
+        });
+      }
+      setDeleteConfirmState(null);
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'ToDoの一括削除に失敗しました'
+      );
+    } finally {
+      setDeletingTodos(false);
+    }
   };
 
   return (
@@ -698,7 +752,19 @@ export function KanbanBoard({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {totalTodoCount > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setDeleteConfirmState({ mode: 'all', count: totalTodoCount })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              全ToDo削除
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setReportOpen(true)}
@@ -778,6 +844,20 @@ export function KanbanBoard({
               className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
             >
               {moving ? '移動中...' : '一括移動'}
+            </button>
+            <button
+              type="button"
+              disabled={moving}
+              onClick={() =>
+                setDeleteConfirmState({
+                  mode: 'selected',
+                  todoIds: Array.from(selectedTodoIds),
+                })
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              選択を削除
             </button>
             <button
               type="button"
@@ -926,6 +1006,31 @@ export function KanbanBoard({
                     maxLength={1000}
                     className="w-full resize-none rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
                   />
+
+                  <div className="flex items-center gap-1.5">
+                    <label
+                      htmlFor={`new-todo-date-${col.id}`}
+                      className="shrink-0 text-[11px] font-medium text-slate-600"
+                    >
+                      目標日:
+                    </label>
+                    <input
+                      id={`new-todo-date-${col.id}`}
+                      type="date"
+                      value={newTodoTargetDate}
+                      onChange={(e) => setNewTodoTargetDate(e.target.value)}
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 focus:border-slate-400 focus:outline-none"
+                    />
+                    {newTodoTargetDate && (
+                      <button
+                        type="button"
+                        onClick={() => setNewTodoTargetDate('')}
+                        className="rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100"
+                      >
+                        解除
+                      </button>
+                    )}
+                  </div>
 
                   <div className="flex justify-end gap-1.5">
                     <button
@@ -1241,11 +1346,68 @@ export function KanbanBoard({
         open={Boolean(editingItem)}
         todo={editingItem?.todo ?? null}
         areaName={editingItem?.areaName}
+        areaTargetDate={
+          editingItem
+            ? project.records[editingItem.areaCode]?.targetDate ?? null
+            : null
+        }
         columns={columns}
         onClose={() => setEditingItem(null)}
         onSave={handleEditTodoSave}
         onDelete={handleEditTodoDelete}
       />
+
+      {deleteConfirmState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!deletingTodos) setDeleteConfirmState(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {deleteConfirmState.mode === 'all'
+                    ? 'プロジェクト内の全ToDoを削除しますか？'
+                    : `選択した ${deleteConfirmState.todoIds.length} 件のToDoを削除しますか？`}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                  {deleteConfirmState.mode === 'all'
+                    ? `全 ${deleteConfirmState.count} 件のToDoを削除します。`
+                    : `選択中の ${deleteConfirmState.todoIds.length} 件のToDoを削除します。`}
+                  この操作は取り消せません。なお、エリアの色・目標日や GIS レイヤーの地物はそのまま残ります。
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingTodos}
+                onClick={() => setDeleteConfirmState(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                disabled={deletingTodos}
+                onClick={() => void executeBulkDelete()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingTodos ? '削除中...' : '削除する'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <KanbanReportDialog
         open={reportOpen}

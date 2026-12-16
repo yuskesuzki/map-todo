@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   CalendarClock,
   Check,
@@ -84,6 +85,10 @@ export function AreaDialog({
   const [todoSearch, setTodoSearch] = useState('');
   const [editingTodo, setEditingTodo] = useState<TodoItem | null>(null);
   const [showUncheckedOnly, setShowUncheckedOnly] = useState(false);
+  const [pendingTargetDateConfirm, setPendingTargetDateConfirm] = useState<{
+    nextTargetDate: string;
+    count: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!area) {
@@ -101,6 +106,7 @@ export function AreaDialog({
     setEditingMemoTodoIds({});
     setTodoSearch('');
     setShowUncheckedOnly(false);
+    setPendingTargetDateConfirm(null);
   }, [area, record]);
 
   useEffect(() => {
@@ -249,11 +255,38 @@ export function AreaDialog({
         title: t.title,
         completed: t.completed,
         memo: t.memo,
+        targetDate: t.targetDate ?? null,
         completedBy: t.completed ? t.completedBy ?? null : null,
         kanbanColumnId: t.kanbanColumnId,
         kanbanOrder: t.kanbanOrder,
       })),
     });
+  };
+
+  const handleChangeAreaTargetDate = (nextDate: string) => {
+    if (nextDate === targetDate) return;
+    const configuredTodoCount = todos.filter((t) => Boolean(t.targetDate)).length;
+    if (configuredTodoCount > 0) {
+      setPendingTargetDateConfirm({
+        nextTargetDate: nextDate,
+        count: configuredTodoCount,
+      });
+      return;
+    }
+    setTargetDate(nextDate);
+  };
+
+  const confirmAreaTargetDateChange = () => {
+    if (!pendingTargetDateConfirm) return;
+    const { nextTargetDate } = pendingTargetDateConfirm;
+    setTargetDate(nextTargetDate);
+    setTodos((prev) =>
+      prev.map((t) => ({
+        ...t,
+        targetDate: nextTargetDate ? nextTargetDate : null,
+      }))
+    );
+    setPendingTargetDateConfirm(null);
   };
 
   const handleSubmit = async (event: FormEvent) => {
@@ -493,6 +526,12 @@ export function AreaDialog({
                                   {todo.title}
                                 </span>
                               </label>
+                              {todo.targetDate && (
+                                <TargetDateBadge
+                                  targetDate={todo.targetDate}
+                                  isCompleted={todo.completed}
+                                />
+                              )}
                               <select
                                 value={todo.kanbanColumnId}
                                 onChange={(e) =>
@@ -687,13 +726,13 @@ export function AreaDialog({
                     id="area-target-date"
                     type="date"
                     value={targetDate}
-                    onChange={(e) => setTargetDate(e.target.value)}
+                    onChange={(e) => handleChangeAreaTargetDate(e.target.value)}
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-slate-500 focus:outline-none"
                   />
                   {targetDate && (
                     <button
                       type="button"
-                      onClick={() => setTargetDate('')}
+                      onClick={() => handleChangeAreaTargetDate('')}
                       className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                     >
                       クリア
@@ -808,6 +847,7 @@ export function AreaDialog({
         open={Boolean(editingTodo)}
         todo={editingTodo}
         areaName={area.name}
+        areaTargetDate={targetDate || null}
         columns={kanbanColumns ?? DEFAULT_KANBAN_COLUMNS}
         onClose={() => setEditingTodo(null)}
         onSave={(values) => {
@@ -826,6 +866,7 @@ export function AreaDialog({
                     ...t,
                     title: values.title,
                     memo: values.memo,
+                    targetDate: values.targetDate,
                     kanbanColumnId: values.kanbanColumnId,
                     completed: nextCompleted,
                     completedBy: nextCompleted
@@ -841,6 +882,54 @@ export function AreaDialog({
           setTodos((prev) => prev.filter((t) => t.id !== editingTodo.id));
         }}
       />
+
+      {pendingTargetDateConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={() => setPendingTargetDateConfirm(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {pendingTargetDateConfirm.nextTargetDate
+                    ? 'ToDoの目標完了日も上書きされます'
+                    : 'ToDoの目標完了日も消去されます'}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                  このエリア内の {pendingTargetDateConfirm.count} 件の ToDo に個別の目標完了日が設定されています。
+                  {pendingTargetDateConfirm.nextTargetDate
+                    ? `エリア全体の目標日を設定すると、これらの ToDo の目標完了日も「${pendingTargetDateConfirm.nextTargetDate}」で上書きされます。`
+                    : 'エリア全体の目標日をクリアすると、これらの ToDo に設定済みの目標完了日も消去されます。'}
+                  よろしいですか？
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingTargetDateConfirm(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={confirmAreaTargetDateChange}
+                className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-amber-700"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

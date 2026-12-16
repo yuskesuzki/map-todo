@@ -1,4 +1,5 @@
 import type {
+  BulkDeleteTodosInput,
   CreateGisLayerInput,
   CreateProjectInput,
   CreateUserInput,
@@ -192,6 +193,19 @@ export async function moveKanbanTodo(
     }
   );
   return data.project;
+}
+
+export async function bulkDeleteProjectTodos(
+  projectId: string,
+  input: BulkDeleteTodosInput
+): Promise<{ project: ProjectDetail; deletedCount: number }> {
+  return requestJson<{ project: ProjectDetail; deletedCount: number }>(
+    `/api/projects/${encodeURIComponent(projectId)}/todos/bulk-delete`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
 }
 
 export async function upsertGisLayerFeature(

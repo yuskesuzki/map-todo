@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Trash2, X } from 'lucide-react';
+import { formatTargetDate } from '../shared/datetime.ts';
 import { resolveKanbanColumnId } from '../shared/kanban.ts';
 import type { KanbanColumn, TodoItem } from '../shared/types.ts';
 
@@ -7,11 +8,13 @@ interface TodoEditDialogProps {
   open: boolean;
   todo: TodoItem | null;
   areaName?: string;
+  areaTargetDate?: string | null;
   columns: readonly KanbanColumn[];
   onClose: () => void;
   onSave: (values: {
     title: string;
     memo: string;
+    targetDate: string | null;
     kanbanColumnId: string;
   }) => Promise<void> | void;
   onDelete: () => Promise<void> | void;
@@ -21,6 +24,7 @@ export function TodoEditDialog({
   open,
   todo,
   areaName,
+  areaTargetDate,
   columns,
   onClose,
   onSave,
@@ -28,6 +32,7 @@ export function TodoEditDialog({
 }: TodoEditDialogProps) {
   const [title, setTitle] = useState('');
   const [memo, setMemo] = useState('');
+  const [targetDate, setTargetDate] = useState('');
   const [kanbanColumnId, setKanbanColumnId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -37,6 +42,7 @@ export function TodoEditDialog({
     if (!open || !todo) return;
     setTitle(todo.title);
     setMemo(todo.memo ?? '');
+    setTargetDate(todo.targetDate ?? '');
     const colIdSet = new Set(columns.map((c) => c.id));
     const resolvedColId = colIdSet.has(todo.kanbanColumnId)
       ? todo.kanbanColumnId
@@ -63,6 +69,7 @@ export function TodoEditDialog({
       await onSave({
         title: trimmedTitle.slice(0, 200),
         memo: memo.trim().slice(0, 1000),
+        targetDate: targetDate ? targetDate : null,
         kanbanColumnId,
       });
       onClose();
@@ -171,6 +178,40 @@ export function TodoEditDialog({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="todo-edit-target-date"
+              className="mb-1.5 block text-xs font-semibold text-slate-700"
+            >
+              最終目標日（任意）
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="todo-edit-target-date"
+                type="date"
+                value={targetDate}
+                onChange={(e) => setTargetDate(e.target.value)}
+                disabled={submitting}
+                className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-50"
+              />
+              {targetDate && (
+                <button
+                  type="button"
+                  onClick={() => setTargetDate('')}
+                  disabled={submitting}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+                >
+                  解除
+                </button>
+              )}
+            </div>
+            {!targetDate && areaTargetDate && (
+              <p className="mt-1 text-[11px] text-slate-500">
+                未設定時はエリアの目標日（{formatTargetDate(areaTargetDate)}）を継承します
+              </p>
+            )}
           </div>
 
           <div>

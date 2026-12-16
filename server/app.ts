@@ -39,6 +39,7 @@ import {
 } from './agentService.ts';
 import { geocodeJapaneseAddress } from './geocoder.ts';
 import {
+  bulkDeleteProjectTodos,
   createGisLayer,
   createProjectAsync,
   deleteAreaRecord,
@@ -146,6 +147,7 @@ function parseTodosBody(
       title?: unknown;
       completed?: unknown;
       memo?: unknown;
+      targetDate?: unknown;
       completedBy?: unknown;
       kanbanColumnId?: unknown;
       kanbanOrder?: unknown;
@@ -169,6 +171,19 @@ function parseTodosBody(
     if (typeof obj.memo === 'string' && obj.memo.length > 1000) {
       return { ok: false, error: 'ToDo項目のメモは1000文字以内で入力してください' };
     }
+    let todoTargetDate: string | null | undefined;
+    if (obj.targetDate !== undefined) {
+      if (obj.targetDate === null || obj.targetDate === '') {
+        todoTargetDate = null;
+      } else if (typeof obj.targetDate === 'string' && isValidDateString(obj.targetDate)) {
+        todoTargetDate = obj.targetDate;
+      } else {
+        return {
+          ok: false,
+          error: 'ToDo項目の目標日は YYYY-MM-DD 形式で指定してください',
+        };
+      }
+    }
     if (obj.kanbanColumnId !== undefined && typeof obj.kanbanColumnId !== 'string') {
       return { ok: false, error: 'ToDo項目のカンバン列IDが不正です' };
     }
@@ -187,6 +202,7 @@ function parseTodosBody(
       title,
       completed: obj.completed,
       memo: typeof obj.memo === 'string' ? obj.memo : '',
+      targetDate: todoTargetDate,
       completedBy: parsedCompletedBy.value,
       kanbanColumnId:
         typeof obj.kanbanColumnId === 'string' && obj.kanbanColumnId.trim()
@@ -271,6 +287,7 @@ function parseAreaSettingsBody(
           id?: unknown;
           title?: unknown;
           memo?: unknown;
+          targetDate?: unknown;
           kanbanColumnId?: unknown;
         };
         const title = typeof todoObj.title === 'string' ? todoObj.title.trim() : '';
@@ -295,6 +312,22 @@ function parseAreaSettingsBody(
             error: 'ToDo項目のメモは1000文字以内で入力してください',
           };
         }
+        let todoTargetDate: string | null | undefined;
+        if (todoObj.targetDate !== undefined) {
+          if (todoObj.targetDate === null || todoObj.targetDate === '') {
+            todoTargetDate = null;
+          } else if (
+            typeof todoObj.targetDate === 'string' &&
+            isValidDateString(todoObj.targetDate)
+          ) {
+            todoTargetDate = todoObj.targetDate;
+          } else {
+            return {
+              ok: false,
+              error: 'ToDo項目の目標日は YYYY-MM-DD 形式で指定してください',
+            };
+          }
+        }
         if (todoObj.kanbanColumnId !== undefined && typeof todoObj.kanbanColumnId !== 'string') {
           return { ok: false, error: 'ToDo項目のカンバン列IDが不正です' };
         }
@@ -302,6 +335,7 @@ function parseAreaSettingsBody(
           id: typeof todoObj.id === 'string' ? todoObj.id : undefined,
           title,
           memo: typeof todoObj.memo === 'string' ? todoObj.memo : undefined,
+          targetDate: todoTargetDate,
           kanbanColumnId:
             typeof todoObj.kanbanColumnId === 'string' && todoObj.kanbanColumnId.trim()
               ? todoObj.kanbanColumnId.trim()
@@ -907,6 +941,51 @@ export function createApp(
     }
     return c.json({
       project: await hydrateProjectExternalGisLayers(dataDir, updated),
+    });
+  });
+
+  app.post('/api/projects/:id/todos/bulk-delete', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidProjectId(id)) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+
+    let body: { todoIds?: unknown; deleteAll?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const deleteAll = body.deleteAll === true;
+    let todoIds: string[] | undefined;
+    if (body.todoIds !== undefined) {
+      if (
+        !Array.isArray(body.todoIds) ||
+        body.todoIds.some((item) => typeof item !== 'string')
+      ) {
+        return c.json({ error: 'todoIds は文字列配列で指定してください' }, 400);
+      }
+      todoIds = body.todoIds;
+    }
+
+    if (!deleteAll && (!todoIds || todoIds.length === 0)) {
+      return c.json(
+        { error: '削除対象の todoIds または deleteAll: true を指定してください' },
+        400
+      );
+    }
+
+    const result = await bulkDeleteProjectTodos(dataDir, id, {
+      todoIds,
+      deleteAll,
+    });
+    if (!result) {
+      return c.json({ error: 'プロジェクトが見つかりません' }, 404);
+    }
+    return c.json({
+      project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+      deletedCount: result.deletedCount,
     });
   });
 

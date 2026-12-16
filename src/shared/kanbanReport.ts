@@ -88,7 +88,7 @@ export function generateKanbanMarkdownReport(
         areaCode: record.areaCode,
         areaName: record.areaName,
         isTarget: record.isTarget,
-        targetDate: record.targetDate,
+        targetDate: todo.targetDate ?? record.targetDate,
         column: col,
         bucket,
       });

@@ -16,6 +16,7 @@ import {
 import type {
   AreaRecord,
   AreaSettingInput,
+  BulkDeleteTodosInput,
   CreateGisLayerInput,
   CreateProjectInput,
   GisBBox,
@@ -88,6 +89,7 @@ interface AreaTodoRow {
   completed_by_icon: string | null;
   completed_by_color: string | null;
   completed_at: string | null;
+  target_date: string | null;
 }
 
 interface KanbanColumnRow {
@@ -161,6 +163,7 @@ function ensureSchema(db: DatabaseSync): void {
       title TEXT NOT NULL,
       completed INTEGER NOT NULL DEFAULT 0,
       memo TEXT NOT NULL DEFAULT '',
+      target_date TEXT DEFAULT NULL,
       sort_order INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (area_code) REFERENCES area_records(area_code) ON DELETE CASCADE
     );
@@ -251,6 +254,9 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!todoColNames.has('completed_at')) {
     db.exec('ALTER TABLE area_todos ADD COLUMN completed_at TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('target_date')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN target_date TEXT DEFAULT NULL;');
   }
 
   const colCountRow = db
@@ -777,7 +783,7 @@ function readProjectDetailFromDb(
   const todoRows = db
     .prepare(
       `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date
        FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
@@ -800,6 +806,7 @@ function readProjectDetailFromDb(
       title: todo.title,
       completed,
       memo: todo.memo ?? '',
+      ...(todo.target_date ? { targetDate: todo.target_date } : {}),
       completedBy: buildUserSnapshot(
         todo.completed_by_id,
         todo.completed_by_name,
@@ -944,8 +951,8 @@ function applyAreaSettings(
   const insertTodoStmt = db.prepare(
     `INSERT INTO area_todos (
        id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-       completed_by_id, completed_by_name, completed_by_icon, completed_by_color
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   for (const [areaCode, setting] of Object.entries(areaSettings)) {
@@ -983,6 +990,7 @@ function applyAreaSettings(
       title: string;
       completed: number;
       memo: string;
+      targetDate: string | null;
       kanbanColumnId: string;
       kanbanOrder: number;
       completedById: string | null;
@@ -1042,12 +1050,19 @@ function applyAreaSettings(
 
         const memo =
           item.memo !== undefined ? item.memo : matched ? matched.memo ?? '' : '';
+        const targetDate =
+          item.targetDate !== undefined
+            ? item.targetDate && isValidDateString(item.targetDate)
+              ? item.targetDate
+              : null
+            : matched?.target_date ?? null;
 
         return {
           id: todoId,
           title: trimmedTitle,
           completed,
           memo,
+          targetDate,
           kanbanColumnId,
           kanbanOrder,
           completedById: completed && matched ? matched.completed_by_id ?? null : null,
@@ -1062,6 +1077,7 @@ function applyAreaSettings(
         title: t.title,
         completed: t.completed,
         memo: t.memo ?? '',
+        targetDate: t.target_date ?? null,
         kanbanColumnId: resolveKanbanColumnId(
           kanbanColumns,
           Boolean(t.completed),
@@ -1126,7 +1142,8 @@ function applyAreaSettings(
           todo.completedById,
           todo.completedByName,
           todo.completedByIcon,
-          todo.completedByColor
+          todo.completedByColor,
+          todo.targetDate
         );
       });
     }
@@ -1284,6 +1301,7 @@ export async function createProjectAsync(
           id: newId,
           title: t.title,
           memo: t.memo ?? '',
+          ...(t.targetDate ? { targetDate: t.targetDate } : {}),
         };
       }),
     };
@@ -1675,7 +1693,7 @@ export function upsertAreaRecord(
           const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
           const existingTodoRows = db
             .prepare(
-              'SELECT id, kanban_column_id, kanban_order, completed, completed_at FROM area_todos WHERE area_code = ?'
+              'SELECT id, kanban_column_id, kanban_order, completed, completed_at, target_date FROM area_todos WHERE area_code = ?'
             )
             .all(area.code) as Array<{
             id: string;
@@ -1683,6 +1701,7 @@ export function upsertAreaRecord(
             kanban_order: number;
             completed: number;
             completed_at: string | null;
+            target_date: string | null;
           }>;
           const existingTodoMap = new Map(existingTodoRows.map((r) => [r.id, r]));
           const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
@@ -1691,9 +1710,9 @@ export function upsertAreaRecord(
           const insertTodo = db.prepare(
             `INSERT INTO area_todos (
                id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at
+               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
@@ -1735,6 +1754,12 @@ export function upsertAreaRecord(
             const completedAt = completed
               ? (existing?.completed ? existing.completed_at : null) ?? now
               : null;
+            const todoTargetDate =
+              todo.targetDate !== undefined
+                ? todo.targetDate && isValidDateString(todo.targetDate)
+                  ? todo.targetDate
+                  : null
+                : existing?.target_date ?? null;
             insertTodo.run(
               todoId,
               area.code,
@@ -1748,7 +1773,8 @@ export function upsertAreaRecord(
               completedBy?.name ?? null,
               completedBy?.icon ?? null,
               completedBy?.color ?? null,
-              completedAt
+              completedAt,
+              todoTargetDate
             );
           });
         }
@@ -3017,4 +3043,165 @@ export async function exportGisLayerFlatGeobuf(
     layerName: info.name,
     bytes,
   };
+}
+
+export async function bulkDeleteProjectTodos(
+  dataDir: string,
+  projectId: string,
+  input: BulkDeleteTodosInput
+): Promise<{ project: ProjectDetail; deletedCount: number } | null> {
+  if (!isValidProjectId(projectId)) {
+    return null;
+  }
+  const dbPath = getProjectDbPath(dataDir, projectId);
+  if (!fs.existsSync(dbPath)) {
+    return null;
+  }
+
+  const normalizedIds = Array.isArray(input.todoIds)
+    ? Array.from(
+        new Set(
+          input.todoIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const deleteAll = Boolean(input.deleteAll);
+
+  if (!deleteAll && normalizedIds.length === 0) {
+    const project = await getProjectAsync(dataDir, projectId);
+    if (!project) return null;
+    return { project, deletedCount: 0 };
+  }
+
+  const dbResult = withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const now = new Date().toISOString();
+      let deletedIdSet = new Set<string>();
+      const externalLayers: Array<{ id: string; externalPath: string }> = [];
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (deleteAll) {
+          const allRows = db
+            .prepare('SELECT id FROM area_todos')
+            .all() as Array<{ id: string }>;
+          deletedIdSet = new Set(allRows.map((r) => r.id));
+          db.prepare('DELETE FROM area_todos').run();
+        } else {
+          const chunkSize = 400;
+          for (let i = 0; i < normalizedIds.length; i += chunkSize) {
+            const chunk = normalizedIds.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => '?').join(', ');
+            const foundRows = db
+              .prepare(`SELECT id FROM area_todos WHERE id IN (${placeholders})`)
+              .all(...chunk) as Array<{ id: string }>;
+            for (const row of foundRows) {
+              deletedIdSet.add(row.id);
+            }
+            db.prepare(`DELETE FROM area_todos WHERE id IN (${placeholders})`).run(
+              ...chunk
+            );
+          }
+        }
+
+        if (deletedIdSet.size > 0) {
+          // SQLite 保存の GIS 地物にある削除済み ToDo への todoId リンクのみ解除（地物自体は残す）
+          const featureRows = db
+            .prepare(
+              `SELECT layer_id, id, properties_json
+               FROM gis_features
+               WHERE properties_json LIKE '%"todoId"%'`
+            )
+            .all() as Array<{
+            layer_id: string;
+            id: string;
+            properties_json: string;
+          }>;
+          const updateFeatProps = db.prepare(
+            'UPDATE gis_features SET properties_json = ? WHERE layer_id = ? AND id = ?'
+          );
+          for (const feat of featureRows) {
+            try {
+              const parsed = JSON.parse(feat.properties_json) as Record<
+                string,
+                unknown
+              >;
+              if (
+                typeof parsed?.todoId === 'string' &&
+                deletedIdSet.has(parsed.todoId)
+              ) {
+                const { todoId: _removed, ...rest } = parsed;
+                updateFeatProps.run(
+                  JSON.stringify(rest),
+                  feat.layer_id,
+                  feat.id
+                );
+              }
+            } catch {
+              // 不正JSONはスキップ
+            }
+          }
+
+          const extRows = db
+            .prepare(
+              `SELECT id, external_path
+               FROM gis_layers
+               WHERE storage_type = 'flatgeobuf' AND external_path IS NOT NULL`
+            )
+            .all() as Array<{ id: string; external_path: string }>;
+          for (const row of extRows) {
+            externalLayers.push({ id: row.id, externalPath: row.external_path });
+          }
+
+          db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(
+            now,
+            projectId
+          );
+        }
+
+        db.exec('COMMIT');
+        return { deletedIdSet, externalLayers };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (!dbResult) {
+    return null;
+  }
+
+  if (dbResult.deletedIdSet.size > 0 && dbResult.externalLayers.length > 0) {
+    for (const layer of dbResult.externalLayers) {
+      const features = await readFlatGeobufFeatures(dataDir, layer.externalPath);
+      let changed = false;
+      const nextFeatures = features.map((feat) => {
+        if (
+          typeof feat.properties?.todoId === 'string' &&
+          dbResult.deletedIdSet.has(feat.properties.todoId)
+        ) {
+          changed = true;
+          const { todoId: _removed, ...rest } = feat.properties;
+          return { ...feat, properties: rest };
+        }
+        return feat;
+      });
+      if (changed) {
+        writeFlatGeobufFeatures(dataDir, layer.externalPath, nextFeatures);
+      }
+    }
+  }
+
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return null;
+  }
+  return { project, deletedCount: dbResult.deletedIdSet.size };
 }

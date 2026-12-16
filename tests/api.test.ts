@@ -3381,4 +3381,192 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       ],
     });
   });
+
+  it('supports per-todo targetDate persistence, area fallback, validation, and agent API', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '個別目標日テスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            isTarget: true,
+            targetDate: '2099-12-31',
+            todos: [
+              { title: '個別期限あり', targetDate: '2000-01-10' },
+              { title: 'エリア継承タスク' },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project } = (await createRes.json()) as { project: ProjectDetail };
+    const tokyoTodos = project.records['13'].todos;
+    expect(tokyoTodos.find((t) => t.title === '個別期限あり')?.targetDate).toBe(
+      '2000-01-10'
+    );
+    expect(
+      tokyoTodos.find((t) => t.title === 'エリア継承タスク')?.targetDate
+    ).toBeUndefined();
+
+    // Invalid todo targetDate -> 400
+    const badRes = await app.request(`/api/projects/${project.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-16 10:00',
+        memo: '',
+        todos: [
+          { title: '不正日付', completed: false, targetDate: '2026-02-30' },
+        ],
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // Agent API: overdueOnly respects per-todo targetDate over area targetDate
+    const overdueRes = await app.request(
+      `/api/agent/projects/${project.id}/todos/remaining?overdueOnly=true`
+    );
+    expect(overdueRes.status).toBe(200);
+    const overdueData = (await overdueRes.json()) as {
+      remainingTodos: Array<{ title: string; targetDate: string | null }>;
+    };
+    expect(overdueData.remainingTodos.map((t) => t.title)).toEqual([
+      '個別期限あり',
+    ]);
+    expect(overdueData.remainingTodos[0].targetDate).toBe('2000-01-10');
+
+    // All remaining: 個別期限あり (2000-01-10) sorts before エリア継承タスク (2099-12-31)
+    const allRemRes = await app.request(
+      `/api/agent/projects/${project.id}/todos/remaining`
+    );
+    const allRemData = (await allRemRes.json()) as {
+      remainingTodos: Array<{ title: string; targetDate: string | null }>;
+    };
+    expect(allRemData.remainingTodos).toHaveLength(2);
+    expect(allRemData.remainingTodos[0]).toMatchObject({
+      title: '個別期限あり',
+      targetDate: '2000-01-10',
+    });
+    expect(allRemData.remainingTodos[1]).toMatchObject({
+      title: 'エリア継承タスク',
+      targetDate: '2099-12-31',
+    });
+
+    // Update todo targetDate via PUT area record
+    const updateRes = await app.request(`/api/projects/${project.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-16 10:05',
+        memo: '',
+        isTarget: true,
+        targetDate: '2099-12-31',
+        todos: tokyoTodos.map((t) => ({
+          id: t.id,
+          title: t.title,
+          completed: t.completed,
+          memo: t.memo,
+          targetDate: t.title === '個別期限あり' ? '2099-06-01' : null,
+        })),
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updatedData = (await updateRes.json()) as { project: ProjectDetail };
+    expect(
+      updatedData.project.records['13'].todos.find((t) => t.title === '個別期限あり')
+        ?.targetDate
+    ).toBe('2099-06-01');
+  });
+
+  it('supports bulk deleting selected todos and all todos while preserving area metadata and GIS features', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '一括削除テスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            color: '#ef4444',
+            isTarget: true,
+            targetDate: '2099-05-01',
+            todos: [{ title: '東京A' }, { title: '東京B' }],
+          },
+          '27': {
+            color: '#3b82f6',
+            todos: [{ title: '大阪A' }],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project } = (await createRes.json()) as { project: ProjectDetail };
+
+    const tokyoA = project.records['13'].todos.find((t) => t.title === '東京A')!;
+    const osakaA = project.records['27'].todos.find((t) => t.title === '大阪A')!;
+
+    // Add a GIS layer with a feature linked to 東京A via todoId
+    const layerRes = await app.request(`/api/projects/${project.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'テストスポット',
+        features: [
+          {
+            id: 'feat-1',
+            geometry: { type: 'Point', coordinates: [139.7671, 35.6812] },
+            properties: { name: '東京A', todoId: tokyoA.id },
+          },
+        ],
+      }),
+    });
+    expect(layerRes.status).toBe(201);
+
+    // 1. Bulk delete selected todos across areas (東京A + 大阪A)
+    const delSelectedRes = await app.request(
+      `/api/projects/${project.id}/todos/bulk-delete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ todoIds: [tokyoA.id, osakaA.id] }),
+      }
+    );
+    expect(delSelectedRes.status).toBe(200);
+    const delSelectedData = (await delSelectedRes.json()) as {
+      project: ProjectDetail;
+      deletedCount: number;
+    };
+    expect(delSelectedData.deletedCount).toBe(2);
+    expect(delSelectedData.project.records['13'].todos.map((t) => t.title)).toEqual([
+      '東京B',
+    ]);
+    expect(delSelectedData.project.records['27'].todos).toEqual([]);
+    // Area color/targetDate & GIS feature are preserved, todoId link cleared
+    expect(delSelectedData.project.records['13'].color).toBe('#ef4444');
+    expect(delSelectedData.project.records['13'].targetDate).toBe('2099-05-01');
+    expect(delSelectedData.project.records['27'].color).toBe('#3b82f6');
+    expect(delSelectedData.project.gisLayers[0].features).toHaveLength(1);
+    expect(delSelectedData.project.gisLayers[0].features[0].properties.todoId).toBeUndefined();
+
+    // 2. Bulk delete all remaining todos
+    const delAllRes = await app.request(
+      `/api/projects/${project.id}/todos/bulk-delete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deleteAll: true }),
+      }
+    );
+    expect(delAllRes.status).toBe(200);
+    const delAllData = (await delAllRes.json()) as {
+      project: ProjectDetail;
+      deletedCount: number;
+    };
+    expect(delAllData.deletedCount).toBe(1);
+    expect(delAllData.project.records['13'].todos).toEqual([]);
+    expect(delAllData.project.records['13'].targetDate).toBe('2099-05-01');
+  });
 });

@@ -37,6 +37,11 @@ const areaInputSchema = z.object({
       z.object({
         title: z.string().describe('ToDoタイトル'),
         memo: z.string().optional().describe('ToDoメモ'),
+        targetDate: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('ToDo個別の達成目標日（YYYY-MM-DD形式、解除時はnull）'),
       })
     )
     .optional()

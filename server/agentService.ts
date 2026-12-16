@@ -89,7 +89,7 @@ export interface AgentAreaInput {
   isTarget?: boolean;
   targetDate?: string | null;
   color?: string | null;
-  todos?: Array<{ title: string; memo?: string }>;
+  todos?: Array<{ title: string; memo?: string; targetDate?: string | null }>;
 }
 
 export interface AgentCreateProjectInput {
@@ -167,7 +167,21 @@ function validateAndBuildAreaSetting(
           error: `ToDoメモは1000文字以内で指定してください（${title}）`,
         };
       }
-      todos.push({ title, memo });
+      let todoTargetDate: string | null | undefined;
+      if (rawTodo.targetDate !== undefined) {
+        if (rawTodo.targetDate === null || rawTodo.targetDate === '') {
+          todoTargetDate = null;
+        } else if (isValidDateString(rawTodo.targetDate)) {
+          todoTargetDate = rawTodo.targetDate;
+        } else {
+          return {
+            ok: false,
+            status: 400,
+            error: `ToDo「${title}」の目標日は YYYY-MM-DD 形式で指定してください`,
+          };
+        }
+      }
+      todos.push({ title, memo, targetDate: todoTargetDate });
     }
   }
 
@@ -329,6 +343,7 @@ export function agentPrepareAreaTodos(
           id: t.id,
           title: t.title,
           memo: t.memo,
+          targetDate: t.targetDate ?? null,
         }));
         for (const todo of incomingTodos) {
           if (seen.has(todo.title)) {
@@ -686,15 +701,21 @@ export function agentGetRemainingTodos(
       continue;
     }
 
-    const targetDate = record?.targetDate ?? null;
-    const daysRemaining = targetDate ? getDaysUntilTargetDate(targetDate, now) : null;
-    if (query.overdueOnly && (daysRemaining === null || daysRemaining >= 0)) {
-      continue;
-    }
+    const areaTargetDate = record?.targetDate ?? null;
+    const areaDaysRemaining = areaTargetDate
+      ? getDaysUntilTargetDate(areaTargetDate, now)
+      : null;
 
     const todos = record?.todos ?? [];
     for (const todo of todos) {
       if (!todo.completed) {
+        const effectiveTargetDate = todo.targetDate ?? areaTargetDate;
+        const daysRemaining = effectiveTargetDate
+          ? getDaysUntilTargetDate(effectiveTargetDate, now)
+          : null;
+        if (query.overdueOnly && (daysRemaining === null || daysRemaining >= 0)) {
+          continue;
+        }
         remainingTodos.push({
           todoId: todo.id,
           title: todo.title,
@@ -702,7 +723,7 @@ export function agentGetRemainingTodos(
           areaCode: area.code,
           areaName: area.name,
           isTarget,
-          targetDate,
+          targetDate: effectiveTargetDate,
           daysRemaining,
           kanbanColumnId: todo.kanbanColumnId,
           kanbanColumnName: colNameById.get(todo.kanbanColumnId) ?? todo.kanbanColumnId,
@@ -711,12 +732,17 @@ export function agentGetRemainingTodos(
       }
     }
 
-    if (isTarget && !record?.isCompleted && todos.length === 0) {
+    if (
+      isTarget &&
+      !record?.isCompleted &&
+      todos.length === 0 &&
+      (!query.overdueOnly || (areaDaysRemaining !== null && areaDaysRemaining < 0))
+    ) {
       uncompletedTargetAreas.push({
         areaCode: area.code,
         areaName: area.name,
-        targetDate,
-        daysRemaining,
+        targetDate: areaTargetDate,
+        daysRemaining: areaDaysRemaining,
         memo: record?.memo ?? '',
       });
     }

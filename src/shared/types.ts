@@ -55,6 +55,7 @@ export interface TodoItem {
   title: string;
   completed: boolean;
   memo: string;
+  targetDate?: string | null;
   completedBy?: UserSnapshot | null;
   completedAt?: string | null;
   kanbanColumnId: string;
@@ -186,6 +187,7 @@ export interface AreaTodoSettingInput {
   id?: string;
   title: string;
   memo?: string;
+  targetDate?: string | null;
   kanbanColumnId?: string;
 }
 
@@ -226,9 +228,15 @@ export interface UpsertAreaTodoInput {
   title: string;
   completed: boolean;
   memo?: string;
+  targetDate?: string | null;
   completedBy?: UserSnapshot | null;
   kanbanColumnId?: string;
   kanbanOrder?: number;
+}
+
+export interface BulkDeleteTodosInput {
+  todoIds?: string[];
+  deleteAll?: boolean;
 }
 
 export interface MoveKanbanTodoInput {
