@@ -28,7 +28,12 @@ import {
   type MunicipalityPolygon,
   type PrefectureMunicipalityMapData,
 } from '../data/municipalities/loader.ts';
-import { getContrastingTextColor } from '../shared/colors.ts';
+import {
+  doesTodoMatchMunicipality,
+  doesTodoMatchTown,
+  normalizeSubAreaPath,
+} from '../shared/areas.ts';
+import { blendHexWithWhite, getContrastingTextColor } from '../shared/colors.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import {
   bboxesIntersect,
@@ -146,6 +151,9 @@ export function MunicipalityMapDialog({
   const [selectedMuni, setSelectedMuni] = useState<MunicipalityPolygon | null>(null);
   const [editCompleted, setEditCompleted] = useState(false);
   const [editComment, setEditComment] = useState('');
+  const [showAddMuniTodo, setShowAddMuniTodo] = useState(false);
+  const [newMuniTodoTitle, setNewMuniTodoTitle] = useState('');
+  const [newMuniTodoMemo, setNewMuniTodoMemo] = useState('');
 
   const {
     zoom,
@@ -331,6 +339,18 @@ export function MunicipalityMapDialog({
     }
     return map;
   }, [area, activeView, gisLayers]);
+
+  const todosByMuniName = useMemo(() => {
+    const map = new Map<string, TodoItem[]>();
+    if (!activeView) return map;
+    for (const muni of activeView.municipalities) {
+      const matched = todos.filter((t) => doesTodoMatchMunicipality(t, muni.name));
+      if (matched.length > 0) {
+        map.set(muni.name, matched);
+      }
+    }
+    return map;
+  }, [activeView, todos]);
 
   const surroundingPrefShapes = useMemo(() => {
     if (!area) return [];
@@ -606,6 +626,8 @@ export function MunicipalityMapDialog({
     }
     const rawName = String(feature.properties?.name ?? '').trim();
     if (!rawName) return undefined;
+    const byMatch = todos.find((t) => doesTodoMatchTown(t, muniName, rawName));
+    if (byMatch) return byMatch;
     const fullTitle = rawName.startsWith(muniName)
       ? rawName
       : `${muniName}${rawName}`;
@@ -613,10 +635,14 @@ export function MunicipalityMapDialog({
   };
 
   const openMunicipalitySubDialog = (muni: MunicipalityPolygon) => {
-    const existingTodo = todoByTitle.get(muni.name);
+    const matchedTodos = todosByMuniName.get(muni.name) ?? [];
+    const existingTodo = matchedTodos[0];
     setSelectedMuni(muni);
     setHoveredMuni(null);
     setTooltipPos(null);
+    setShowAddMuniTodo(false);
+    setNewMuniTodoTitle(muni.name);
+    setNewMuniTodoMemo('');
     if (existingTodo) {
       setEditCompleted(existingTodo.completed);
       setEditComment(existingTodo.memo ?? '');
@@ -747,6 +773,11 @@ export function MunicipalityMapDialog({
             title: todoTitle,
             completed: nextCompleted,
             memo: trimmedMemo,
+            subAreaPath: normalizeSubAreaPath(
+              `${townViewMuni.name}/${rawName}`,
+              area.name,
+              area.shortName
+            ),
             completedBy: nextCompleted ? activeUserSnapshot : null,
             kanbanColumnId: nextColumnId,
             kanbanOrder: todos.length,
@@ -767,6 +798,8 @@ export function MunicipalityMapDialog({
           title: t.title,
           completed: t.completed,
           memo: t.memo,
+          subAreaPath: t.subAreaPath ?? '',
+          targetDate: t.targetDate ?? null,
           completedBy: t.completed ? t.completedBy ?? null : null,
           kanbanColumnId: t.kanbanColumnId,
           kanbanOrder: t.kanbanOrder,
@@ -860,7 +893,23 @@ export function MunicipalityMapDialog({
     openMunicipalitySubDialog(muni);
   };
 
-  const selectedTodo = selectedMuni ? todoByTitle.get(selectedMuni.name) : undefined;
+  const selectedMuniTodos = selectedMuni
+    ? todosByMuniName.get(selectedMuni.name) ?? []
+    : [];
+  const selectedTodo = selectedMuniTodos.length === 1 ? selectedMuniTodos[0] : undefined;
+
+  const serializeMuniTodosForSave = (list: TodoItem[]) =>
+    list.map((t) => ({
+      id: t.id,
+      title: t.title,
+      completed: t.completed,
+      memo: t.memo,
+      subAreaPath: t.subAreaPath ?? '',
+      targetDate: t.targetDate ?? null,
+      completedBy: t.completed ? t.completedBy ?? null : null,
+      kanbanColumnId: t.kanbanColumnId,
+      kanbanOrder: t.kanbanOrder,
+    }));
 
   const handleSaveMunicipalityTodo = async (event: FormEvent) => {
     event.preventDefault();
@@ -874,6 +923,7 @@ export function MunicipalityMapDialog({
             ...t,
             completed: editCompleted,
             memo: editComment.trim().slice(0, 1000),
+            subAreaPath: t.subAreaPath || selectedMuni.name,
             completedBy: editCompleted ? activeUserSnapshot : null,
             kanbanColumnId: resolveKanbanColumnId(
               effectiveColumns,
@@ -892,20 +942,84 @@ export function MunicipalityMapDialog({
       targetDate: record?.targetDate ?? null,
       manualCompleted: false,
       updatedBy: activeUserSnapshot,
-      todos: nextTodos.map((t) => ({
-        id: t.id,
-        title: t.title,
-        completed: t.completed,
-        memo: t.memo,
-        completedBy: t.completed ? t.completedBy ?? null : null,
-        kanbanColumnId: t.kanbanColumnId,
-        kanbanOrder: t.kanbanOrder,
-      })),
+      todos: serializeMuniTodosForSave(nextTodos),
     });
     setSelectedMuni(null);
   };
 
-  const hoveredTodo = hoveredMuni ? todoByTitle.get(hoveredMuni.name) : undefined;
+  const handleToggleMuniTodoItem = async (todoId: string) => {
+    const nextTodos = todos.map((t) => {
+      if (t.id !== todoId) return t;
+      const nextCompleted = !t.completed;
+      return {
+        ...t,
+        completed: nextCompleted,
+        completedBy: nextCompleted ? activeUserSnapshot : null,
+        kanbanColumnId: resolveKanbanColumnId(
+          effectiveColumns,
+          nextCompleted,
+          t.kanbanColumnId
+        ),
+      };
+    });
+
+    await onSaveArea(area.code, {
+      updatedAt: getLocalDateTimeInputValue(),
+      memo: record?.memo ?? '',
+      color: record?.color ?? null,
+      isTarget: record?.isTarget ?? false,
+      targetDate: record?.targetDate ?? null,
+      manualCompleted: false,
+      updatedBy: activeUserSnapshot,
+      todos: serializeMuniTodosForSave(nextTodos),
+    });
+  };
+
+  const handleAddMunicipalityTodo = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selectedMuni) return;
+    const trimmedTitle = newMuniTodoTitle.trim().slice(0, 200);
+    if (!trimmedTitle) return;
+
+    const firstCol = effectiveColumns[0];
+    const nextCompleted = firstCol ? firstCol.isDone : false;
+    const nextTodos: TodoItem[] = [
+      ...todos,
+      {
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `muni-${Date.now()}`,
+        title: trimmedTitle,
+        completed: nextCompleted,
+        memo: newMuniTodoMemo.trim().slice(0, 1000),
+        subAreaPath: normalizeSubAreaPath(
+          selectedMuni.name,
+          area.name,
+          area.shortName
+        ),
+        completedBy: nextCompleted ? activeUserSnapshot : null,
+        kanbanColumnId: firstCol?.id ?? 'todo',
+        kanbanOrder: todos.length,
+      },
+    ];
+
+    await onSaveArea(area.code, {
+      updatedAt: getLocalDateTimeInputValue(),
+      memo: record?.memo ?? '',
+      color: record?.color ?? null,
+      isTarget: record?.isTarget ?? false,
+      targetDate: record?.targetDate ?? null,
+      manualCompleted: false,
+      updatedBy: activeUserSnapshot,
+      todos: serializeMuniTodosForSave(nextTodos),
+    });
+    setShowAddMuniTodo(false);
+    setSelectedMuni(null);
+  };
+
+  const hoveredTodos = hoveredMuni ? todosByMuniName.get(hoveredMuni.name) ?? [] : [];
+  const hoveredTodo = hoveredTodos.length === 1 ? hoveredTodos[0] : undefined;
 
   return (
     <div
@@ -1557,13 +1671,22 @@ export function MunicipalityMapDialog({
                   ))}
 
                   {activeView.municipalities.map((muni) => {
-                    const todo = todoByTitle.get(muni.name);
-                    const isRegistered = Boolean(todo);
-                    const isDone = Boolean(todo?.completed);
+                    const muniTodos = todosByMuniName.get(muni.name) ?? [];
+                    const totalMuniTodos = muniTodos.length;
+                    const doneMuniTodos = muniTodos.filter((t) => t.completed).length;
+                    const isRegistered = totalMuniTodos > 0;
+                    const isDone = isRegistered && doneMuniTodos === totalMuniTodos;
+                    const isPartial =
+                      isRegistered && doneMuniTodos > 0 && doneMuniTodos < totalMuniTodos;
                     const isHovered = hoveredMuni?.code === muni.code;
 
                     const fill = isDone
                       ? effectiveColor
+                      : isPartial
+                      ? blendHexWithWhite(
+                          effectiveColor,
+                          0.3 + (doneMuniTodos / totalMuniTodos) * 0.5
+                        )
                       : isHovered
                       ? '#e2e8f0'
                       : isRegistered
@@ -1635,16 +1758,33 @@ export function MunicipalityMapDialog({
 
                   {showLabels &&
                     activeView.municipalities.map((muni) => {
-                      const todo = todoByTitle.get(muni.name);
-                      const isDone = Boolean(todo?.completed);
-                      const isRegistered = Boolean(todo);
-                      const textColor = isDone
-                        ? getContrastingTextColor(effectiveColor)
-                        : isRegistered
-                        ? '#0f172a'
-                        : '#475569';
+                      const muniTodos = todosByMuniName.get(muni.name) ?? [];
+                      const totalMuniTodos = muniTodos.length;
+                      const doneMuniTodos = muniTodos.filter((t) => t.completed).length;
+                      const isRegistered = totalMuniTodos > 0;
+                      const isDone = isRegistered && doneMuniTodos === totalMuniTodos;
+                      const isPartial =
+                        isRegistered &&
+                        doneMuniTodos > 0 &&
+                        doneMuniTodos < totalMuniTodos;
+                      const labelFill = isDone
+                        ? effectiveColor
+                        : isPartial
+                        ? blendHexWithWhite(
+                            effectiveColor,
+                            0.3 + (doneMuniTodos / totalMuniTodos) * 0.5
+                          )
+                        : '#ffffff';
+                      const textColor =
+                        isDone || isPartial
+                          ? getContrastingTextColor(labelFill)
+                          : isRegistered
+                          ? '#0f172a'
+                          : '#475569';
                       const haloColor =
-                        isDone && textColor === '#ffffff' ? '#0f172a' : '#ffffff';
+                        (isDone || isPartial) && textColor === '#ffffff'
+                          ? '#0f172a'
+                          : '#ffffff';
 
                       return (
                         <text
@@ -1710,7 +1850,11 @@ export function MunicipalityMapDialog({
                   街区地図あり（クリックで開く）
                 </span>
               )}
-              {hoveredTodo ? (
+              {hoveredTodos.length > 1 ? (
+                <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+                  進捗 {hoveredTodos.filter((t) => t.completed).length}/{hoveredTodos.length}
+                </span>
+              ) : hoveredTodo ? (
                 hoveredTodo.completed ? (
                   <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
                     完了
@@ -1726,6 +1870,27 @@ export function MunicipalityMapDialog({
                 </span>
               )}
             </div>
+            {hoveredTodos.length > 1 && (
+              <ul className="mt-1.5 space-y-0.5 border-t border-slate-100 pt-1 text-[11px] text-slate-700">
+                {hoveredTodos.slice(0, 5).map((t) => (
+                  <li key={t.id} className="flex items-center gap-1.5 truncate">
+                    <span
+                      className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                        t.completed ? 'bg-emerald-500' : 'bg-amber-400'
+                      }`}
+                    />
+                    <span className={t.completed ? 'line-through text-slate-400' : ''}>
+                      {t.title}
+                    </span>
+                  </li>
+                ))}
+                {hoveredTodos.length > 5 && (
+                  <li className="text-[10px] text-slate-400">
+                    他 {hoveredTodos.length - 5} 件...
+                  </li>
+                )}
+              </ul>
+            )}
             {hoveredTodo?.completed && hoveredTodo.completedBy && (
               <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
                 <span>マーク:</span>
@@ -1774,7 +1939,7 @@ export function MunicipalityMapDialog({
                 </button>
               </div>
 
-              {selectedTodo ? (
+              {selectedTodo && !showAddMuniTodo ? (
                 <form onSubmit={handleSaveMunicipalityTodo} className="mt-4 space-y-4">
                   <div>
                     <span className="mb-1.5 block text-xs font-semibold text-slate-700">
@@ -1872,15 +2037,30 @@ export function MunicipalityMapDialog({
                   </div>
 
                   <div className="mt-4 flex flex-wrap justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => void handleOpenTownMap(selectedMuni)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
-                    >
-                      <MapPin className="h-3.5 w-3.5" />
-                      町丁目マップを開く
-                    </button>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => void handleOpenTownMap(selectedMuni)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                      >
+                        <MapPin className="h-3.5 w-3.5" />
+                        町丁目マップ
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => {
+                          setNewMuniTodoTitle('');
+                          setNewMuniTodoMemo('');
+                          setShowAddMuniTodo(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        別ToDo追加
+                      </button>
+                    </div>
                     <div className="flex gap-2">
                       <button
                         type="button"
@@ -1901,11 +2081,66 @@ export function MunicipalityMapDialog({
                     </div>
                   </div>
                 </form>
-              ) : (
+              ) : selectedMuniTodos.length >= 2 && !showAddMuniTodo ? (
                 <div className="mt-4 space-y-4">
-                  <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-600">
-                    「{selectedMuni.name}」は{area.name}のToDoリストに登録されていないため、ここでは操作できません（読み取り専用）。
-                  </p>
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>
+                      関連ToDo: <strong>{selectedMuniTodos.length}</strong> 件（完了{' '}
+                      {selectedMuniTodos.filter((t) => t.completed).length} 件）
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => {
+                        setNewMuniTodoTitle('');
+                        setNewMuniTodoMemo('');
+                        setShowAddMuniTodo(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      ToDoを追加
+                    </button>
+                  </div>
+                  <ul className="max-h-60 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+                    {selectedMuniTodos.map((t) => (
+                      <li
+                        key={t.id}
+                        className="flex items-start justify-between gap-2 px-3 py-2 hover:bg-slate-50"
+                      >
+                        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                          <input
+                            type="checkbox"
+                            checked={t.completed}
+                            disabled={isSubmitting}
+                            onChange={() => void handleToggleMuniTodoItem(t.id)}
+                            className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
+                          />
+                          <div className="min-w-0">
+                            <div
+                              className={`text-sm font-medium ${
+                                t.completed
+                                  ? 'text-slate-400 line-through'
+                                  : 'text-slate-900'
+                              }`}
+                            >
+                              {t.title}
+                            </div>
+                            {t.subAreaPath && (
+                              <div className="text-[11px] text-indigo-600">
+                                {t.subAreaPath.split('/').join(' / ')}
+                              </div>
+                            )}
+                            {t.memo.trim() && (
+                              <div className="mt-0.5 text-xs text-slate-500">
+                                {t.memo}
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
                   <div className="flex flex-wrap justify-between gap-2">
                     <button
                       type="button"
@@ -1915,20 +2150,6 @@ export function MunicipalityMapDialog({
                       <MapPin className="h-3.5 w-3.5" />
                       町丁目マップを開く
                     </button>
-                    <div className="flex flex-wrap justify-end gap-2">
-                    {onOpenAreaSettings && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedMuni(null);
-                          onOpenAreaSettings(area.code);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                      >
-                        <Settings className="h-3.5 w-3.5" />
-                        プロジェクト設定でToDo追加
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => setSelectedMuni(null)}
@@ -1936,9 +2157,96 @@ export function MunicipalityMapDialog({
                     >
                       閉じる
                     </button>
-                    </div>
                   </div>
                 </div>
+              ) : (
+                <form onSubmit={handleAddMunicipalityTodo} className="mt-4 space-y-4">
+                  <div className="rounded-xl border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
+                    サブエリア <span className="font-semibold">{area.name} / {selectedMuni.name}</span> に紐づけて ToDo を登録します。
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="muni-new-todo-title"
+                      className="mb-1.5 block text-xs font-semibold text-slate-700"
+                    >
+                      ToDoタイトル <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      id="muni-new-todo-title"
+                      type="text"
+                      required
+                      maxLength={200}
+                      value={newMuniTodoTitle}
+                      onChange={(e) => setNewMuniTodoTitle(e.target.value)}
+                      placeholder={`${selectedMuni.name} の確認事項など`}
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="muni-new-todo-memo"
+                      className="mb-1.5 block text-xs font-semibold text-slate-700"
+                    >
+                      メモ・コメント（任意）
+                    </label>
+                    <textarea
+                      id="muni-new-todo-memo"
+                      rows={2}
+                      maxLength={1000}
+                      value={newMuniTodoMemo}
+                      onChange={(e) => setNewMuniTodoMemo(e.target.value)}
+                      placeholder="メモを入力..."
+                      className="w-full resize-y rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenTownMap(selectedMuni)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      町丁目マップを開く
+                    </button>
+                    <div className="flex flex-wrap justify-end gap-2">
+                      {onOpenAreaSettings && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedMuni(null);
+                            onOpenAreaSettings(area.code);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Settings className="h-3.5 w-3.5" />
+                          一括設定
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => {
+                          if (showAddMuniTodo && selectedMuniTodos.length > 0) {
+                            setShowAddMuniTodo(false);
+                          } else {
+                            setSelectedMuni(null);
+                          }
+                        }}
+                        className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {showAddMuniTodo && selectedMuniTodos.length > 0 ? '戻る' : 'キャンセル'}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmitting || !newMuniTodoTitle.trim()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {isSubmitting ? '登録中...' : 'ToDoを追加'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
               )}
             </div>
           </div>

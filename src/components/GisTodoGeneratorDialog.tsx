@@ -5,7 +5,12 @@ import {
   updateProject,
   upsertGisLayerFeature,
 } from '../api/client.ts';
-import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
+import {
+  extractSubAreaPathFromProperties,
+  getAreaByCode,
+  getAreasForMapType,
+  getAreaUnitLabel,
+} from '../shared/areas.ts';
 import {
   buildMergedAreaSettingsForGisTodos,
   detectAreasForGisLayer,
@@ -154,14 +159,25 @@ export function GisTodoGeneratorDialog({
       return;
     }
 
+    const featureMapById = new Map(layer.features.map((f) => [f.id, f]));
     const { areaSettings, addedCount, featureTodoLinks } =
       buildMergedAreaSettingsForGisTodos(
-        readyRows.map((r) => ({
-          featureId: r.featureId,
-          areaCode: r.areaCode,
-          title: r.title,
-          memo: r.memo,
-        })),
+        readyRows.map((r) => {
+          const areaInfo = getAreaByCode(project.mapType, r.areaCode);
+          const feat = featureMapById.get(r.featureId);
+          const subAreaPath = extractSubAreaPathFromProperties(
+            feat?.properties,
+            areaInfo?.name,
+            areaInfo?.shortName
+          );
+          return {
+            featureId: r.featureId,
+            areaCode: r.areaCode,
+            title: r.title,
+            memo: r.memo,
+            ...(subAreaPath ? { subAreaPath } : {}),
+          };
+        }),
         project.records
       );
 

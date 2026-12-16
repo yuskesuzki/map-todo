@@ -55,6 +55,7 @@ export interface TodoItem {
   title: string;
   completed: boolean;
   memo: string;
+  subAreaPath?: string;
   targetDate?: string | null;
   completedBy?: UserSnapshot | null;
   completedAt?: string | null;
@@ -187,6 +188,7 @@ export interface AreaTodoSettingInput {
   id?: string;
   title: string;
   memo?: string;
+  subAreaPath?: string | null;
   targetDate?: string | null;
   kanbanColumnId?: string;
 }
@@ -228,6 +230,7 @@ export interface UpsertAreaTodoInput {
   title: string;
   completed: boolean;
   memo?: string;
+  subAreaPath?: string | null;
   targetDate?: string | null;
   completedBy?: UserSnapshot | null;
   kanbanColumnId?: string;

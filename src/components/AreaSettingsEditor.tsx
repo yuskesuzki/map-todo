@@ -23,6 +23,7 @@ export interface AreaDraftTodo {
   title: string;
   memo: string;
   completed?: boolean;
+  subAreaPath?: string;
   targetDate?: string | null;
 }
 
@@ -82,6 +83,7 @@ export function buildAreaSettingsPayload(
         id: todo.id,
         title: todo.title,
         memo: todo.memo,
+        ...(todo.subAreaPath !== undefined ? { subAreaPath: todo.subAreaPath } : {}),
         ...(todo.targetDate !== undefined ? { targetDate: todo.targetDate } : {}),
       })),
     };
@@ -259,7 +261,8 @@ export function AreaSettingsEditor({
     return currentSetting.todos.filter(
       (todo) =>
         todo.title.toLowerCase().includes(query) ||
-        todo.memo.toLowerCase().includes(query)
+        todo.memo.toLowerCase().includes(query) ||
+        (todo.subAreaPath ?? '').toLowerCase().includes(query)
     );
   }, [currentSetting.todos, todoSearch]);
 
@@ -277,6 +280,7 @@ export function AreaSettingsEditor({
           id: createLocalTodoId(),
           title,
           memo: '',
+          subAreaPath: title,
         });
       }
       return additions.length > 0
@@ -874,6 +878,11 @@ export function AreaSettingsEditor({
                               <span className="truncate text-xs font-medium text-slate-800">
                                 {todo.title}
                               </span>
+                              {todo.subAreaPath && (
+                                <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                                  {todo.subAreaPath.split('/').join(' / ')}
+                                </span>
+                              )}
                               {todo.completed && (
                                 <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                                   完了済

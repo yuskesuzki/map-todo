@@ -147,6 +147,8 @@ function parseTodosBody(
       title?: unknown;
       completed?: unknown;
       memo?: unknown;
+      subAreaPath?: unknown;
+      areaPath?: unknown;
       targetDate?: unknown;
       completedBy?: unknown;
       kanbanColumnId?: unknown;
@@ -170,6 +172,24 @@ function parseTodosBody(
     }
     if (typeof obj.memo === 'string' && obj.memo.length > 1000) {
       return { ok: false, error: 'ToDo項目のメモは1000文字以内で入力してください' };
+    }
+    const rawSubArea =
+      obj.subAreaPath !== undefined ? obj.subAreaPath : obj.areaPath;
+    let todoSubAreaPath: string | null | undefined;
+    if (rawSubArea !== undefined) {
+      if (rawSubArea === null) {
+        todoSubAreaPath = '';
+      } else if (typeof rawSubArea === 'string') {
+        if (rawSubArea.trim().length > 200) {
+          return {
+            ok: false,
+            error: 'ToDo項目のサブエリアパスは200文字以内で入力してください',
+          };
+        }
+        todoSubAreaPath = rawSubArea;
+      } else {
+        return { ok: false, error: 'ToDo項目のサブエリアパスの形式が不正です' };
+      }
     }
     let todoTargetDate: string | null | undefined;
     if (obj.targetDate !== undefined) {
@@ -202,6 +222,7 @@ function parseTodosBody(
       title,
       completed: obj.completed,
       memo: typeof obj.memo === 'string' ? obj.memo : '',
+      ...(todoSubAreaPath !== undefined ? { subAreaPath: todoSubAreaPath } : {}),
       targetDate: todoTargetDate,
       completedBy: parsedCompletedBy.value,
       kanbanColumnId:
@@ -287,6 +308,8 @@ function parseAreaSettingsBody(
           id?: unknown;
           title?: unknown;
           memo?: unknown;
+          subAreaPath?: unknown;
+          areaPath?: unknown;
           targetDate?: unknown;
           kanbanColumnId?: unknown;
         };
@@ -312,6 +335,27 @@ function parseAreaSettingsBody(
             error: 'ToDo項目のメモは1000文字以内で入力してください',
           };
         }
+        const rawTodoSubArea =
+          todoObj.subAreaPath !== undefined ? todoObj.subAreaPath : todoObj.areaPath;
+        let todoSubAreaPath: string | null | undefined;
+        if (rawTodoSubArea !== undefined) {
+          if (rawTodoSubArea === null) {
+            todoSubAreaPath = '';
+          } else if (typeof rawTodoSubArea === 'string') {
+            if (rawTodoSubArea.trim().length > 200) {
+              return {
+                ok: false,
+                error: 'ToDo項目のサブエリアパスは200文字以内で入力してください',
+              };
+            }
+            todoSubAreaPath = rawTodoSubArea;
+          } else {
+            return {
+              ok: false,
+              error: 'ToDo項目のサブエリアパスの形式が不正です',
+            };
+          }
+        }
         let todoTargetDate: string | null | undefined;
         if (todoObj.targetDate !== undefined) {
           if (todoObj.targetDate === null || todoObj.targetDate === '') {
@@ -335,6 +379,7 @@ function parseAreaSettingsBody(
           id: typeof todoObj.id === 'string' ? todoObj.id : undefined,
           title,
           memo: typeof todoObj.memo === 'string' ? todoObj.memo : undefined,
+          ...(todoSubAreaPath !== undefined ? { subAreaPath: todoSubAreaPath } : {}),
           targetDate: todoTargetDate,
           kanbanColumnId:
             typeof todoObj.kanbanColumnId === 'string' && todoObj.kanbanColumnId.trim()

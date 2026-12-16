@@ -18,7 +18,16 @@ import {
   JAPAN_MAP_PREFECTURES,
 } from '../src/data/japanMapData.ts';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../src/data/japanMunicipalities.ts';
-import { resolveAreaByQuery } from '../src/shared/areas.ts';
+import {
+  doesSubAreaPathMatchFilter,
+  doesTodoMatchMunicipality,
+  doesTodoMatchTown,
+  extractSubAreaPathFromProperties,
+  formatAreaBreadcrumb,
+  formatFullAreaPath,
+  normalizeSubAreaPath,
+  resolveAreaByQuery,
+} from '../src/shared/areas.ts';
 import {
   blendHexWithWhite,
   getAreaFillIntensity,
@@ -3568,5 +3577,174 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(delAllData.deletedCount).toBe(1);
     expect(delAllData.project.records['13'].todos).toEqual([]);
     expect(delAllData.project.records['13'].targetDate).toBe('2099-05-01');
+  });
+
+  it('normalizes virtual subAreaPath hierarchies, matches municipalities/towns, and extracts paths from GIS properties', () => {
+    expect(
+      normalizeSubAreaPath(' 北海道 ／ 江別市 / ゆめみの南町 ', '北海道', '北海道')
+    ).toBe('江別市/ゆめみの南町');
+    expect(
+      normalizeSubAreaPath('東京 / 千代田区 / 丸の内1丁目', '東京都', '東京')
+    ).toBe('千代田区/丸の内1丁目');
+    expect(normalizeSubAreaPath('  /  /  ', '北海道')).toBe('');
+
+    expect(formatFullAreaPath('北海道', '江別市/ゆめみの南町')).toBe(
+      '北海道/江別市/ゆめみの南町'
+    );
+    expect(formatAreaBreadcrumb('北海道', '江別市/ゆめみの南町')).toBe(
+      '北海道 / 江別市 / ゆめみの南町'
+    );
+    expect(formatAreaBreadcrumb('北海道', '')).toBe('北海道');
+
+    expect(doesSubAreaPathMatchFilter('江別市/ゆめみの南町', '江別市')).toBe(true);
+    expect(
+      doesSubAreaPathMatchFilter('江別市/ゆめみの南町', '江別市/ゆめみの南町')
+    ).toBe(true);
+    expect(doesSubAreaPathMatchFilter('江別市/ゆめみの南町', '江別')).toBe(false);
+    expect(doesSubAreaPathMatchFilter('', '江別市')).toBe(false);
+
+    expect(
+      doesTodoMatchMunicipality(
+        { title: '別のタイトル', subAreaPath: '江別市/ゆめみの南町' },
+        '江別市'
+      )
+    ).toBe(true);
+    expect(doesTodoMatchMunicipality({ title: '江別市' }, '江別市')).toBe(true);
+    expect(
+      doesTodoMatchMunicipality(
+        { title: '江別市観光', subAreaPath: '札幌市' },
+        '江別市'
+      )
+    ).toBe(false);
+
+    expect(
+      doesTodoMatchTown(
+        { title: '丸の内調査', subAreaPath: '千代田区/丸の内1丁目' },
+        '千代田区',
+        '丸の内1丁目'
+      )
+    ).toBe(true);
+    expect(
+      doesTodoMatchTown({ title: '千代田区丸の内1丁目' }, '千代田区', '丸の内1丁目')
+    ).toBe(true);
+
+    expect(
+      extractSubAreaPathFromProperties(
+        { prefName: '北海道', muniName: '江別市', townName: 'ゆめみの南町' },
+        '北海道',
+        '北海道'
+      )
+    ).toBe('江別市/ゆめみの南町');
+    expect(
+      extractSubAreaPathFromProperties(
+        { areaPath: '東京都/渋谷区/道玄坂' },
+        '東京都',
+        '東京'
+      )
+    ).toBe('渋谷区/道玄坂');
+  });
+
+  it('persists subAreaPath on area todos, preserves on template clone, validates length, and merges GIS subAreaPath', async () => {
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'サブエリアテスト',
+        mapType: 'japan',
+        areaSettings: {
+          '1': {
+            todos: [
+              { title: '公園調査', subAreaPath: '北海道/江別市/ゆめみの南町' },
+              { title: 'パス未指定' },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project } = (await createRes.json()) as { project: ProjectDetail };
+    const hokkaidoTodos = project.records['1'].todos;
+    expect(hokkaidoTodos.find((t) => t.title === '公園調査')?.subAreaPath).toBe(
+      '江別市/ゆめみの南町'
+    );
+    expect(hokkaidoTodos.find((t) => t.title === 'パス未指定')?.subAreaPath).toBeUndefined();
+
+    // areaPath alias & empty clear via PUT /areas/:areaCode
+    const putRes = await app.request(`/api/projects/${project.id}/areas/1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-16 20:10',
+        memo: '',
+        todos: [
+          {
+            id: hokkaidoTodos[0].id,
+            title: '公園調査',
+            completed: false,
+            areaPath: '北海道/札幌市/中央区',
+          },
+          {
+            id: hokkaidoTodos[1].id,
+            title: 'パス未指定',
+            completed: false,
+            subAreaPath: '',
+          },
+        ],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const putData = (await putRes.json()) as { project: ProjectDetail };
+    expect(putData.project.records['1'].todos[0].subAreaPath).toBe('札幌市/中央区');
+    expect(putData.project.records['1'].todos[1].subAreaPath).toBeUndefined();
+
+    // >200 chars -> 400
+    const badRes = await app.request(`/api/projects/${project.id}/areas/1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-16 20:11',
+        memo: '',
+        todos: [
+          {
+            title: '長すぎるパス',
+            completed: false,
+            subAreaPath: 'あ'.repeat(201),
+          },
+        ],
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // Template clone preserves subAreaPath
+    const cloneRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'サブエリア複製',
+        sourceProjectId: project.id,
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+    const cloned = ((await cloneRes.json()) as { project: ProjectDetail }).project;
+    expect(cloned.records['1'].todos.find((t) => t.title === '公園調査')?.subAreaPath).toBe(
+      '札幌市/中央区'
+    );
+
+    // buildMergedAreaSettingsForGisTodos carries subAreaPath
+    const merged = buildMergedAreaSettingsForGisTodos(
+      [
+        {
+          areaCode: '13',
+          title: '渋谷カフェ',
+          memo: '',
+          subAreaPath: '渋谷区/神南',
+        },
+      ],
+      putData.project.records
+    );
+    expect(merged.areaSettings['13'].todos?.[0]).toMatchObject({
+      title: '渋谷カフェ',
+      subAreaPath: '渋谷区/神南',
+    });
   });
 });

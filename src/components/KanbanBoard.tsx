@@ -32,7 +32,16 @@ import {
   moveKanbanTodo,
   saveAreaRecord,
 } from '../api/client.ts';
-import { getAreasForMapType, getAreaUnitLabel } from '../shared/areas.ts';
+import { JAPAN_MUNICIPALITIES_BY_PREF } from '../data/japanMunicipalities.ts';
+import {
+  doesSubAreaPathMatchFilter,
+  formatAreaBreadcrumb,
+  formatFullAreaPath,
+  getAreasForMapType,
+  getAreaUnitLabel,
+  getSubAreaSegments,
+  normalizeSubAreaPath,
+} from '../shared/areas.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import { resolveKanbanColumnId } from '../shared/kanban.ts';
 import type {
@@ -74,6 +83,7 @@ export function KanbanBoard({
 }: KanbanBoardProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [areaFilter, setAreaFilter] = useState<string>('all');
+  const [subAreaFilter, setSubAreaFilter] = useState<string>('all');
   const [targetOnly, setTargetOnly] = useState(false);
 
   const [draggedTodoId, setDraggedTodoId] = useState<string | null>(null);
@@ -88,6 +98,7 @@ export function KanbanBoard({
   const [newTodoAreaCode, setNewTodoAreaCode] = useState<string>('');
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTodoMemo, setNewTodoMemo] = useState('');
+  const [newTodoSubAreaPath, setNewTodoSubAreaPath] = useState('');
   const [newTodoTargetDate, setNewTodoTargetDate] = useState('');
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
@@ -206,8 +217,70 @@ export function KanbanBoard({
     return map;
   }, [columns, colIdSet, project.records]);
 
+  const areaByCode = useMemo(() => {
+    const map = new Map<string, { name: string; shortName: string }>();
+    for (const a of allAreas) {
+      map.set(a.code, { name: a.name, shortName: a.shortName });
+    }
+    return map;
+  }, [allAreas]);
+
+  const collectSubAreaPrefixesForArea = useCallback(
+    (code: string): string[] => {
+      if (!code || code === 'all') return [];
+      const rec = project.records[code];
+      if (!rec) return [];
+      const set = new Set<string>();
+      for (const t of rec.todos) {
+        const segs = getSubAreaSegments(t.subAreaPath);
+        for (let i = 1; i <= segs.length; i++) {
+          set.add(segs.slice(0, i).join('/'));
+        }
+      }
+      return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
+    },
+    [project.records]
+  );
+
+  const availableSubAreaFilters = useMemo(
+    () => (areaFilter === 'all' ? [] : collectSubAreaPrefixesForArea(areaFilter)),
+    [areaFilter, collectSubAreaPrefixesForArea]
+  );
+
+  const newTodoSubAreaSuggestions = useMemo(() => {
+    if (!newTodoAreaCode) return [];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const s of collectSubAreaPrefixesForArea(newTodoAreaCode)) {
+      if (!seen.has(s)) {
+        seen.add(s);
+        list.push(s);
+      }
+    }
+    if (project.mapType === 'japan') {
+      for (const m of JAPAN_MUNICIPALITIES_BY_PREF[newTodoAreaCode] ?? []) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          list.push(m);
+        }
+      }
+    }
+    return list;
+  }, [newTodoAreaCode, project.mapType, collectSubAreaPrefixesForArea]);
+
+  const editSubAreaSuggestions = useMemo(
+    () =>
+      editingItem
+        ? collectSubAreaPrefixesForArea(editingItem.areaCode)
+        : [],
+    [editingItem, collectSubAreaPrefixesForArea]
+  );
+
   const isFiltered =
-    searchQuery.trim() !== '' || areaFilter !== 'all' || targetOnly;
+    searchQuery.trim() !== '' ||
+    areaFilter !== 'all' ||
+    subAreaFilter !== 'all' ||
+    targetOnly;
 
   const filteredCardsByColumn = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -218,12 +291,23 @@ export function KanbanBoard({
         if (areaFilter !== 'all' && item.areaCode !== areaFilter) {
           return false;
         }
+        if (
+          areaFilter !== 'all' &&
+          subAreaFilter !== 'all' &&
+          !doesSubAreaPathMatchFilter(item.todo.subAreaPath, subAreaFilter)
+        ) {
+          return false;
+        }
         if (targetOnly && !item.isTarget) {
           return false;
         }
         if (query) {
+          const fullPath = formatFullAreaPath(
+            item.areaName,
+            item.todo.subAreaPath
+          );
           const hay =
-            `${item.todo.title} ${item.todo.memo} ${item.areaName}`.toLowerCase();
+            `${item.todo.title} ${item.todo.memo} ${item.areaName} ${item.todo.subAreaPath ?? ''} ${fullPath}`.toLowerCase();
           if (!hay.includes(query)) {
             return false;
           }
@@ -233,7 +317,7 @@ export function KanbanBoard({
       map.set(colId, filtered);
     }
     return map;
-  }, [allCardsByColumn, areaFilter, targetOnly, searchQuery]);
+  }, [allCardsByColumn, areaFilter, subAreaFilter, targetOnly, searchQuery]);
 
   const totalTodoCount = useMemo(() => {
     let total = 0;
@@ -526,6 +610,9 @@ export function KanbanBoard({
     setAddingColumnId(columnId);
     setNewTodoTitle('');
     setNewTodoMemo('');
+    setNewTodoSubAreaPath(
+      areaFilter !== 'all' && subAreaFilter !== 'all' ? subAreaFilter : ''
+    );
     setNewTodoTargetDate('');
     if (!newTodoAreaCode) {
       const defaultArea =
@@ -564,6 +651,7 @@ export function KanbanBoard({
             title: t.title,
             completed: t.completed,
             memo: t.memo,
+            subAreaPath: t.subAreaPath ?? '',
             targetDate: t.targetDate ?? null,
             completedBy: t.completedBy ?? null,
             kanbanColumnId: t.kanbanColumnId,
@@ -573,6 +661,11 @@ export function KanbanBoard({
             title: newTodoTitle.trim(),
             completed: targetCol.isDone,
             memo: newTodoMemo.trim(),
+            subAreaPath: normalizeSubAreaPath(
+              newTodoSubAreaPath,
+              areaByCode.get(newTodoAreaCode)?.name,
+              areaByCode.get(newTodoAreaCode)?.shortName
+            ),
             targetDate: newTodoTargetDate ? newTodoTargetDate : null,
             completedBy: targetCol.isDone ? activeUserSnapshot : null,
             kanbanColumnId: targetCol.id,
@@ -583,6 +676,7 @@ export function KanbanBoard({
       setAddingColumnId(null);
       setNewTodoTitle('');
       setNewTodoMemo('');
+      setNewTodoSubAreaPath('');
       setNewTodoTargetDate('');
     } catch (err) {
       setBoardError(
@@ -596,6 +690,7 @@ export function KanbanBoard({
   const handleEditTodoSave = async (values: {
     title: string;
     memo: string;
+    subAreaPath: string;
     targetDate: string | null;
     kanbanColumnId: string;
   }) => {
@@ -620,6 +715,7 @@ export function KanbanBoard({
             title: t.title,
             completed: t.completed,
             memo: t.memo,
+            subAreaPath: t.subAreaPath ?? '',
             targetDate: t.targetDate ?? null,
             completedBy: t.completedBy ?? null,
             kanbanColumnId: t.kanbanColumnId,
@@ -631,6 +727,7 @@ export function KanbanBoard({
           title: values.title,
           completed: nextCompleted,
           memo: values.memo,
+          subAreaPath: values.subAreaPath,
           targetDate: values.targetDate,
           completedBy: nextCompleted
             ? t.completedBy ?? activeUserSnapshot
@@ -663,6 +760,7 @@ export function KanbanBoard({
           title: t.title,
           completed: t.completed,
           memo: t.memo,
+          subAreaPath: t.subAreaPath ?? '',
           targetDate: t.targetDate ?? null,
           completedBy: t.completedBy ?? null,
           kanbanColumnId: t.kanbanColumnId,
@@ -723,7 +821,11 @@ export function KanbanBoard({
 
           <select
             value={areaFilter}
-            onChange={(e) => setAreaFilter(e.target.value)}
+            onChange={(e) => {
+              setAreaFilter(e.target.value);
+              setSubAreaFilter('all');
+            }}
+            aria-label="エリアで絞り込み"
             className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-slate-400 focus:bg-white focus:outline-none"
           >
             <option value="all">すべての{areaUnitLabel}</option>
@@ -733,6 +835,22 @@ export function KanbanBoard({
               </option>
             ))}
           </select>
+
+          {areaFilter !== 'all' && availableSubAreaFilters.length > 0 && (
+            <select
+              value={subAreaFilter}
+              onChange={(e) => setSubAreaFilter(e.target.value)}
+              aria-label="サブエリアで絞り込み"
+              className="max-w-[200px] rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-900 focus:border-indigo-400 focus:bg-white focus:outline-none"
+            >
+              <option value="all">すべてのサブエリア</option>
+              {availableSubAreaFilters.map((sub) => (
+                <option key={sub} value={sub}>
+                  {sub.split('/').join(' / ')}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"
@@ -998,6 +1116,27 @@ export function KanbanBoard({
                     className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
                   />
 
+                  <div>
+                    <input
+                      type="text"
+                      list={`new-todo-subarea-list-${col.id}`}
+                      value={newTodoSubAreaPath}
+                      onChange={(e) => setNewTodoSubAreaPath(e.target.value)}
+                      placeholder={
+                        project.mapType === 'world'
+                          ? 'サブエリア（例: California/San Francisco・任意）'
+                          : 'サブエリア（例: 千代田区/永田町・任意）'
+                      }
+                      maxLength={200}
+                      className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
+                    />
+                    <datalist id={`new-todo-subarea-list-${col.id}`}>
+                      {newTodoSubAreaSuggestions.map((s) => (
+                        <option key={s} value={s} />
+                      ))}
+                    </datalist>
+                  </div>
+
                   <textarea
                     value={newTodoMemo}
                     onChange={(e) => setNewTodoMemo(e.target.value)}
@@ -1254,16 +1393,25 @@ export function KanbanBoard({
                               <button
                                 type="button"
                                 onClick={() => onOpenArea(item.areaCode)}
-                                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-200"
+                                title={formatAreaBreadcrumb(
+                                  item.areaName,
+                                  item.todo.subAreaPath
+                                )}
+                                className="inline-flex max-w-[200px] items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-200"
                               >
                                 <span
-                                  className="h-2 w-2 rounded-full"
+                                  className="h-2 w-2 shrink-0 rounded-full"
                                   style={{
                                     backgroundColor:
                                       item.areaColor || project.color,
                                   }}
                                 />
-                                {item.areaName}
+                                <span className="truncate">
+                                  {formatAreaBreadcrumb(
+                                    item.areaName,
+                                    item.todo.subAreaPath
+                                  )}
+                                </span>
                               </button>
 
                               {onOpenTodoLocation && (() => {
@@ -1346,6 +1494,14 @@ export function KanbanBoard({
         open={Boolean(editingItem)}
         todo={editingItem?.todo ?? null}
         areaName={editingItem?.areaName}
+        areaShortName={
+          editingItem
+            ? areaByCode.get(editingItem.areaCode)?.shortName
+            : undefined
+        }
+        areaCode={editingItem?.areaCode}
+        mapType={project.mapType}
+        subAreaSuggestions={editSubAreaSuggestions}
         areaTargetDate={
           editingItem
             ? project.records[editingItem.areaCode]?.targetDate ?? null

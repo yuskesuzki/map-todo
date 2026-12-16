@@ -303,7 +303,13 @@ export async function detectAreasForGisLayer(
 }
 
 export function buildMergedAreaSettingsForGisTodos(
-  items: Array<{ areaCode: string; title: string; memo: string; featureId?: string }>,
+  items: Array<{
+    areaCode: string;
+    title: string;
+    memo: string;
+    subAreaPath?: string;
+    featureId?: string;
+  }>,
   existingRecords: Record<string, AreaRecord>
 ): {
   areaSettings: Record<string, AreaSettingInput>;
@@ -314,7 +320,7 @@ export function buildMergedAreaSettingsForGisTodos(
 } {
   const grouped = new Map<
     string,
-    Array<{ title: string; memo: string; featureId?: string }>
+    Array<{ title: string; memo: string; subAreaPath?: string; featureId?: string }>
   >();
   for (const item of items) {
     const trimmedTitle = item.title.trim().slice(0, 200);
@@ -327,6 +333,7 @@ export function buildMergedAreaSettingsForGisTodos(
     list.push({
       title: trimmedTitle,
       memo: item.memo.trim().slice(0, 1000),
+      ...(item.subAreaPath ? { subAreaPath: item.subAreaPath } : {}),
       featureId: item.featureId,
     });
   }
@@ -349,6 +356,8 @@ export function buildMergedAreaSettingsForGisTodos(
       id: t.id,
       title: t.title,
       memo: t.memo,
+      ...(t.subAreaPath !== undefined ? { subAreaPath: t.subAreaPath } : {}),
+      ...(t.targetDate !== undefined ? { targetDate: t.targetDate } : {}),
     }));
 
     let addedForArea = 0;
@@ -373,6 +382,7 @@ export function buildMergedAreaSettingsForGisTodos(
         id: newTodoId,
         title: add.title,
         memo: add.memo,
+        ...(add.subAreaPath ? { subAreaPath: add.subAreaPath } : {}),
       });
       addedCount++;
       addedForArea++;

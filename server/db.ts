@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getAreaByCode, getTotalCountForMapType } from '../src/shared/areas.ts';
+import { getAreaByCode, getTotalCountForMapType, normalizeSubAreaPath } from '../src/shared/areas.ts';
 import { DEFAULT_PROJECT_COLOR, isValidHexColor } from '../src/shared/colors.ts';
 import { isValidDateString } from '../src/shared/datetime.ts';
 import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../src/shared/kanban.ts';
@@ -90,6 +90,7 @@ interface AreaTodoRow {
   completed_by_color: string | null;
   completed_at: string | null;
   target_date: string | null;
+  sub_area_path: string;
 }
 
 interface KanbanColumnRow {
@@ -164,6 +165,7 @@ function ensureSchema(db: DatabaseSync): void {
       completed INTEGER NOT NULL DEFAULT 0,
       memo TEXT NOT NULL DEFAULT '',
       target_date TEXT DEFAULT NULL,
+      sub_area_path TEXT NOT NULL DEFAULT '',
       sort_order INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (area_code) REFERENCES area_records(area_code) ON DELETE CASCADE
     );
@@ -258,6 +260,10 @@ function ensureSchema(db: DatabaseSync): void {
   if (!todoColNames.has('target_date')) {
     db.exec('ALTER TABLE area_todos ADD COLUMN target_date TEXT DEFAULT NULL;');
   }
+  if (!todoColNames.has('sub_area_path')) {
+    db.exec("ALTER TABLE area_todos ADD COLUMN sub_area_path TEXT NOT NULL DEFAULT '';");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_area_todos_area_sub_path ON area_todos(area_code, sub_area_path);');
 
   const colCountRow = db
     .prepare('SELECT COUNT(*) AS count FROM kanban_columns')
@@ -783,7 +789,7 @@ function readProjectDetailFromDb(
   const todoRows = db
     .prepare(
       `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path
        FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
@@ -806,6 +812,7 @@ function readProjectDetailFromDb(
       title: todo.title,
       completed,
       memo: todo.memo ?? '',
+      ...(todo.sub_area_path ? { subAreaPath: todo.sub_area_path } : {}),
       ...(todo.target_date ? { targetDate: todo.target_date } : {}),
       completedBy: buildUserSnapshot(
         todo.completed_by_id,
@@ -928,7 +935,7 @@ function applyAreaSettings(
   );
   const selectTodos = db.prepare(
     `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-            completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+            completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path
      FROM area_todos WHERE area_code = ? ORDER BY sort_order ASC`
   );
   const selectOtherTodoIds = db.prepare(
@@ -951,8 +958,8 @@ function applyAreaSettings(
   const insertTodoStmt = db.prepare(
     `INSERT INTO area_todos (
        id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-       completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   for (const [areaCode, setting] of Object.entries(areaSettings)) {
@@ -991,6 +998,7 @@ function applyAreaSettings(
       completed: number;
       memo: string;
       targetDate: string | null;
+      subAreaPath: string;
       kanbanColumnId: string;
       kanbanOrder: number;
       completedById: string | null;
@@ -1057,12 +1065,18 @@ function applyAreaSettings(
               : null
             : matched?.target_date ?? null;
 
+        const subAreaPath =
+          item.subAreaPath !== undefined
+            ? normalizeSubAreaPath(item.subAreaPath, area.name, area.shortName)
+            : matched?.sub_area_path ?? '';
+
         return {
           id: todoId,
           title: trimmedTitle,
           completed,
           memo,
           targetDate,
+          subAreaPath,
           kanbanColumnId,
           kanbanOrder,
           completedById: completed && matched ? matched.completed_by_id ?? null : null,
@@ -1078,6 +1092,7 @@ function applyAreaSettings(
         completed: t.completed,
         memo: t.memo ?? '',
         targetDate: t.target_date ?? null,
+        subAreaPath: t.sub_area_path ?? '',
         kanbanColumnId: resolveKanbanColumnId(
           kanbanColumns,
           Boolean(t.completed),
@@ -1143,7 +1158,8 @@ function applyAreaSettings(
           todo.completedByName,
           todo.completedByIcon,
           todo.completedByColor,
-          todo.targetDate
+          todo.targetDate,
+          todo.subAreaPath
         );
       });
     }
@@ -1301,6 +1317,7 @@ export async function createProjectAsync(
           id: newId,
           title: t.title,
           memo: t.memo ?? '',
+          ...(t.subAreaPath ? { subAreaPath: t.subAreaPath } : {}),
           ...(t.targetDate ? { targetDate: t.targetDate } : {}),
         };
       }),
@@ -1693,7 +1710,7 @@ export function upsertAreaRecord(
           const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
           const existingTodoRows = db
             .prepare(
-              'SELECT id, kanban_column_id, kanban_order, completed, completed_at, target_date FROM area_todos WHERE area_code = ?'
+              'SELECT id, kanban_column_id, kanban_order, completed, completed_at, target_date, sub_area_path FROM area_todos WHERE area_code = ?'
             )
             .all(area.code) as Array<{
             id: string;
@@ -1702,6 +1719,7 @@ export function upsertAreaRecord(
             completed: number;
             completed_at: string | null;
             target_date: string | null;
+            sub_area_path: string;
           }>;
           const existingTodoMap = new Map(existingTodoRows.map((r) => [r.id, r]));
           const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
@@ -1710,9 +1728,9 @@ export function upsertAreaRecord(
           const insertTodo = db.prepare(
             `INSERT INTO area_todos (
                id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date
+               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
@@ -1760,6 +1778,10 @@ export function upsertAreaRecord(
                   ? todo.targetDate
                   : null
                 : existing?.target_date ?? null;
+            const todoSubAreaPath =
+              todo.subAreaPath !== undefined
+                ? normalizeSubAreaPath(todo.subAreaPath, area.name, area.shortName)
+                : existing?.sub_area_path ?? '';
             insertTodo.run(
               todoId,
               area.code,
@@ -1774,7 +1796,8 @@ export function upsertAreaRecord(
               completedBy?.icon ?? null,
               completedBy?.color ?? null,
               completedAt,
-              todoTargetDate
+              todoTargetDate,
+              todoSubAreaPath
             );
           });
         }

@@ -12,6 +12,7 @@ import {
 import {
   createGisLayer,
   deleteGisLayerFeature,
+  saveAreaRecord,
   upsertGisLayerFeature,
 } from '../api/client.ts';
 import {
@@ -20,7 +21,9 @@ import {
   getGeocodeLevelLabel,
   type GeocodingResult,
 } from '../api/geocoder.ts';
+import { normalizeSubAreaPath } from '../shared/areas.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
+import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import { getFeatureLabel } from '../shared/gis.ts';
 import type { GisFeature, GisLayer, ProjectDetail } from '../shared/types.ts';
 import { OsmCoordinatePickerMap } from './OsmCoordinatePickerMap.tsx';
@@ -89,6 +92,7 @@ export function TodoLocationDialog({
   const [geocoding, setGeocoding] = useState(false);
   const [geocodeError, setGeocodeError] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<GeocodingResult | null>(null);
+  const [applySuggestedSubArea, setApplySuggestedSubArea] = useState(true);
   const [manualLat, setManualLat] = useState('');
   const [manualLng, setManualLng] = useState('');
 
@@ -156,6 +160,21 @@ export function TodoLocationDialog({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [target, submitting, geocoding, onClose]);
 
+  const currentTodo = useMemo(() => {
+    if (!target) return undefined;
+    return project.records[target.areaCode]?.todos.find(
+      (t) => t.id === target.todoId
+    );
+  }, [project.records, target]);
+
+  const suggestedSubAreaPath = useMemo(() => {
+    if (!previewResult || !target) return '';
+    return normalizeSubAreaPath(
+      [previewResult.city, previewResult.town].filter(Boolean).join('/'),
+      target.areaName
+    );
+  }, [previewResult, target]);
+
   if (!target) {
     return null;
   }
@@ -175,6 +194,7 @@ export function TodoLocationDialog({
     try {
       const res = await geocodeAddress(trimmed);
       setPreviewResult(res);
+      setApplySuggestedSubArea(!currentTodo?.subAreaPath);
       setManualLat(String(res.lat));
       setManualLng(String(res.lng));
     } catch (err) {
@@ -262,6 +282,34 @@ export function TodoLocationDialog({
           selectedLayerId,
           feature
         );
+      }
+      if (applySuggestedSubArea && suggestedSubAreaPath) {
+        const targetRecord = updated.records[target.areaCode];
+        if (targetRecord) {
+          updated = await saveAreaRecord(updated.id, target.areaCode, {
+            updatedAt: targetRecord.updatedAt || getLocalDateTimeInputValue(),
+            memo: targetRecord.memo ?? '',
+            color: targetRecord.color ?? null,
+            isTarget: targetRecord.isTarget ?? false,
+            targetDate: targetRecord.targetDate ?? null,
+            manualCompleted: targetRecord.manualCompleted ?? false,
+            updatedBy: targetRecord.updatedBy ?? null,
+            todos: targetRecord.todos.map((t) => ({
+              id: t.id,
+              title: t.title,
+              completed: t.completed,
+              memo: t.memo,
+              subAreaPath:
+                t.id === target.todoId
+                  ? suggestedSubAreaPath
+                  : t.subAreaPath ?? '',
+              targetDate: t.targetDate ?? null,
+              completedBy: t.completed ? t.completedBy ?? null : null,
+              kanbanColumnId: t.kanbanColumnId,
+              kanbanOrder: t.kanbanOrder,
+            })),
+          });
+        }
       }
       onProjectUpdated(updated);
       onClose();
@@ -436,11 +484,31 @@ export function TodoLocationDialog({
             </div>
 
             {previewResult && (
-              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700">
-                <span className="text-slate-400">解析住所: </span>
-                <span className="font-semibold">
-                  {formatGeocodedAddress(previewResult) || '（解析結果なし）'}
-                </span>
+              <div className="space-y-2">
+                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700">
+                  <span className="text-slate-400">解析住所: </span>
+                  <span className="font-semibold">
+                    {formatGeocodedAddress(previewResult) || '（解析結果なし）'}
+                  </span>
+                </div>
+                {suggestedSubAreaPath && (
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
+                    <input
+                      type="checkbox"
+                      checked={applySuggestedSubArea}
+                      onChange={(e) => setApplySuggestedSubArea(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-indigo-300 accent-indigo-600"
+                    />
+                    <span>
+                      サブエリア（<strong>{target.areaName} / {suggestedSubAreaPath.split('/').join(' / ')}</strong>）を ToDo に反映する
+                      {currentTodo?.subAreaPath && (
+                        <span className="block text-[11px] text-indigo-700">
+                          ※ 現在の設定「{currentTodo.subAreaPath}」を上書きします
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                )}
               </div>
             )}
 

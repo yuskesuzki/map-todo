@@ -16,6 +16,7 @@ import {
   Target,
   X,
 } from 'lucide-react';
+import { formatAreaBreadcrumb, getSubAreaSegments } from '../shared/areas.ts';
 import {
   getLocalDateTimeInputValue,
   toDateTimeInputValue,
@@ -121,6 +122,17 @@ export function AreaDialog({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [area, isSubmitting, onClose]);
+
+  const areaSubAreaSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const todo of todos) {
+      const segs = getSubAreaSegments(todo.subAreaPath);
+      for (let i = 1; i <= segs.length; i++) {
+        set.add(segs.slice(0, i).join('/'));
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
+  }, [todos]);
 
   const visibleTodos = useMemo(() => {
     const query = todoSearch.trim().toLowerCase();
@@ -255,6 +267,7 @@ export function AreaDialog({
         title: t.title,
         completed: t.completed,
         memo: t.memo,
+        subAreaPath: t.subAreaPath ?? '',
         targetDate: t.targetDate ?? null,
         completedBy: t.completed ? t.completedBy ?? null : null,
         kanbanColumnId: t.kanbanColumnId,
@@ -526,6 +539,14 @@ export function AreaDialog({
                                   {todo.title}
                                 </span>
                               </label>
+                              {todo.subAreaPath && (
+                                <span
+                                  title={formatAreaBreadcrumb(area.name, todo.subAreaPath)}
+                                  className="max-w-[150px] shrink-0 truncate rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                                >
+                                  {todo.subAreaPath.split('/').join(' / ')}
+                                </span>
+                              )}
                               {todo.targetDate && (
                                 <TargetDateBadge
                                   targetDate={todo.targetDate}
@@ -847,6 +868,10 @@ export function AreaDialog({
         open={Boolean(editingTodo)}
         todo={editingTodo}
         areaName={area.name}
+        areaShortName={area.shortName}
+        areaCode={area.code}
+        mapType={mapType}
+        subAreaSuggestions={areaSubAreaSuggestions}
         areaTargetDate={targetDate || null}
         columns={kanbanColumns ?? DEFAULT_KANBAN_COLUMNS}
         onClose={() => setEditingTodo(null)}
@@ -866,6 +891,7 @@ export function AreaDialog({
                     ...t,
                     title: values.title,
                     memo: values.memo,
+                    subAreaPath: values.subAreaPath || undefined,
                     targetDate: values.targetDate,
                     kanbanColumnId: values.kanbanColumnId,
                     completed: nextCompleted,

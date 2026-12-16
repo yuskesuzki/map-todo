@@ -343,6 +343,7 @@ export function agentPrepareAreaTodos(
           id: t.id,
           title: t.title,
           memo: t.memo,
+          ...(t.subAreaPath !== undefined ? { subAreaPath: t.subAreaPath } : {}),
           targetDate: t.targetDate ?? null,
         }));
         for (const todo of incomingTodos) {
