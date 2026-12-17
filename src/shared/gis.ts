@@ -1,16 +1,20 @@
 import {
   JAPAN_MAP_MAINLAND_PROJECTION,
   JAPAN_MAP_OKINAWA_PROJECTION,
+  JAPAN_MAP_PREFECTURES,
 } from '../data/japanMapData.ts';
 import type { MunicipalityProjection } from '../data/municipalities/loader.ts';
+import { WORLD_MAP_COUNTRIES } from '../data/worldMapData.ts';
 import { resolveKanbanColumnId } from './kanban.ts';
 import type {
   AreaRecord,
   GisBBox,
   GisFeature,
+  GisGeometry,
   GisGeometryType,
   GisLayer,
   KanbanColumn,
+  TodoFeatureCheck,
   TodoItem,
 } from './types.ts';
 
@@ -942,6 +946,66 @@ export interface GisFeatureTodoMatch {
   status: GisFeatureTodoStatus;
   matchTitle: string;
   matchedTodos: GisMatchedTodo[];
+  allMatchedTodos?: GisMatchedTodo[];
+  matchedVia?: 'direct' | 'polygon';
+}
+
+export interface GisTodoPolygonIndexEntry {
+  areaCode: string;
+  areaName: string;
+  todo: TodoItem;
+  bbox: GisBBox;
+  area: number;
+}
+
+export function makeTodoFeatureCheckKey(
+  todoId: string,
+  layerId: string,
+  featureId: string
+): string {
+  return `${todoId}::${layerId}::${featureId}`;
+}
+
+export function buildTodoFeatureCheckSet(
+  checks?: readonly TodoFeatureCheck[]
+): Set<string> {
+  const set = new Set<string>();
+  if (!checks) return set;
+  for (const c of checks) {
+    if (c.completed) {
+      set.add(makeTodoFeatureCheckKey(c.todoId, c.layerId, c.featureId));
+    }
+  }
+  return set;
+}
+
+export function buildPolygonTodoIndex(
+  records: Record<string, AreaRecord>
+): GisTodoPolygonIndexEntry[] {
+  const entries: GisTodoPolygonIndexEntry[] = [];
+  for (const record of Object.values(records)) {
+    for (const todo of record.todos) {
+      if (
+        !todo.geometry ||
+        (todo.geometry.type !== 'Polygon' &&
+          todo.geometry.type !== 'MultiPolygon')
+      ) {
+        continue;
+      }
+      const bbox = todo.geometryBBox ?? computeGeometryBBox(todo.geometry);
+      if (!bbox) continue;
+      const area = computeGeometryApproxArea(todo.geometry);
+      entries.push({
+        areaCode: record.areaCode,
+        areaName: record.areaName,
+        todo,
+        bbox,
+        area,
+      });
+    }
+  }
+  entries.sort((a, b) => a.area - b.area);
+  return entries;
 }
 
 export interface GisFeatureVisualStyle {
@@ -985,7 +1049,12 @@ export function resolveGisFeatureTodoMatch(
   feature: GisFeature,
   layer: Pick<GisLayer, 'todoMatchProperty' | 'labelProperty'>,
   todoIndex: Map<string, GisMatchedTodo[]>,
-  restrictAreaCode?: string
+  restrictAreaCode?: string,
+  options?: {
+    layerId?: string;
+    polygonTodos?: readonly GisTodoPolygonIndexEntry[];
+    completedCheckKeys?: ReadonlySet<string>;
+  }
 ): GisFeatureTodoMatch {
   const matchKey = layer.todoMatchProperty.trim() || layer.labelProperty.trim();
   const matchTitle = getFeatureLabel(feature, matchKey);
@@ -1005,15 +1074,72 @@ export function resolveGisFeatureTodoMatch(
       ? allMatches.filter((m) => m.areaCode === restrictAreaCode)
       : allMatches;
 
-  if (matchedTodos.length === 0) {
-    return { status: 'unregistered', matchTitle, matchedTodos: [] };
+  if (matchedTodos.length > 0) {
+    const allCompleted = matchedTodos.every((m) => m.todo.completed);
+    return {
+      status: allCompleted ? 'completed' : 'incomplete',
+      matchTitle,
+      matchedTodos,
+      allMatchedTodos: matchedTodos,
+      matchedVia: 'direct',
+    };
   }
-  const allCompleted = matchedTodos.every((m) => m.todo.completed);
-  return {
-    status: allCompleted ? 'completed' : 'incomplete',
-    matchTitle,
-    matchedTodos,
-  };
+
+  if (options?.polygonTodos && options.polygonTodos.length > 0) {
+    const overlappingEntries = options.polygonTodos.filter(
+      (entry) =>
+        entry.todo.geometry &&
+        isGeometryContainedInPolygon(
+          feature.geometry,
+          entry.todo.geometry,
+          entry.bbox
+        )
+    );
+    const scopedEntries =
+      restrictAreaCode &&
+      overlappingEntries.some((e) => e.areaCode === restrictAreaCode)
+        ? overlappingEntries.filter((e) => e.areaCode === restrictAreaCode)
+        : overlappingEntries;
+
+    if (scopedEntries.length > 0) {
+      const minArea = scopedEntries[0].area;
+      const minSource = scopedEntries[0].todo.geometrySource;
+      const primaryEntries = scopedEntries.filter(
+        (e) =>
+          e.area <= Math.max(minArea * 1.05, 1e-12) &&
+          (!minSource || !e.todo.geometrySource || e.todo.geometrySource === minSource)
+      );
+      const primaryMatches: GisMatchedTodo[] = primaryEntries.map((e) => ({
+        areaCode: e.areaCode,
+        areaName: e.areaName,
+        todo: e.todo,
+      }));
+      const allPolygonMatches: GisMatchedTodo[] = scopedEntries.map((e) => ({
+        areaCode: e.areaCode,
+        areaName: e.areaName,
+        todo: e.todo,
+      }));
+      const isItemCompleted = (m: GisMatchedTodo): boolean => {
+        if (m.todo.completed) return true;
+        if (options.layerId && options.completedCheckKeys && feature.id) {
+          return options.completedCheckKeys.has(
+            makeTodoFeatureCheckKey(m.todo.id, options.layerId, feature.id)
+          );
+        }
+        return false;
+      };
+      const allCompleted = primaryMatches.every(isItemCompleted);
+      return {
+        status: allCompleted ? 'completed' : 'incomplete',
+        matchTitle,
+        matchedTodos: primaryMatches,
+        allMatchedTodos: allPolygonMatches,
+        matchedVia: 'polygon',
+      };
+    }
+  }
+
+  return { status: 'unregistered', matchTitle, matchedTodos: [] };
 }
 
 export function resolveKanbanColorForMatchedTodos(
@@ -1077,6 +1203,17 @@ export function resolveGisFeatureVisualStyle(
       fillOpacity: layer.opacity * 0.4,
     };
   }
+  if (status === 'completed') {
+    const doneColumnColor = options?.kanbanColumns?.find((c) => c.isDone)?.color;
+    return {
+      color:
+        doneColumnColor ||
+        layer.completedColor ||
+        DEFAULT_GIS_COMPLETED_COLOR,
+      opacity: layer.opacity,
+      fillOpacity: layer.opacity * 0.45,
+    };
+  }
   if (status !== 'unregistered' && options?.matchedTodos && options?.kanbanColumns) {
     const kanbanColor = resolveKanbanColorForMatchedTodos(
       options.matchedTodos,
@@ -1086,16 +1223,9 @@ export function resolveGisFeatureVisualStyle(
       return {
         color: kanbanColor,
         opacity: layer.opacity,
-        fillOpacity: status === 'completed' ? layer.opacity * 0.45 : layer.opacity * 0.4,
+        fillOpacity: layer.opacity * 0.4,
       };
     }
-  }
-  if (status === 'completed') {
-    return {
-      color: layer.completedColor || DEFAULT_GIS_COMPLETED_COLOR,
-      opacity: layer.opacity,
-      fillOpacity: layer.opacity * 0.45,
-    };
   }
   if (status === 'incomplete') {
     return {
@@ -1224,4 +1354,492 @@ export function findTownBlockLayersForMunicipality(
 
 export function filterOutTownBlockLayers(layers: readonly GisLayer[]): GisLayer[] {
   return layers.filter((layer) => !isTownBlockGisLayer(layer));
+}
+
+function roundCoord5(val: number): number {
+  return Math.round(val * 100000) / 100000;
+}
+
+export function unprojectMercatorPoint(
+  [x, y]: readonly [number, number],
+  projection: MercatorProjectionParams
+): LonLat {
+  const lon = projection.minX + (x - projection.offsetX) / projection.scale;
+  const my = -(projection.minY + (y - projection.offsetY) / projection.scale);
+  const latRad = 2 * Math.atan(Math.exp((my * Math.PI) / 180)) - Math.PI / 2;
+  const lat = (latRad * 180) / Math.PI;
+  return [
+    roundCoord5(lon),
+    roundCoord5(Math.max(-85.05, Math.min(85.05, lat))),
+  ];
+}
+
+export function unprojectWorldPoint([sx, sy]: readonly [number, number]): LonLat {
+  const x = ((sx - 600) / 580) * 2.74;
+  const y = ((300 - sy) / 285) * 1.43;
+
+  let phi = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, y / NE_B0));
+  for (let i = 0; i < 12; i++) {
+    const phi2 = phi * phi;
+    const phi4 = phi2 * phi2;
+    const f =
+      phi *
+        (NE_B0 +
+          phi2 * (NE_B1 + phi2 * (NE_B2 + phi4 * (NE_B3 + phi2 * NE_B4)))) -
+      y;
+    const df =
+      NE_B0 +
+      3 * NE_B1 * phi2 +
+      5 * NE_B2 * phi4 +
+      9 * NE_B3 * phi4 * phi4 +
+      11 * NE_B4 * phi4 * phi4 * phi2;
+    if (Math.abs(df) < 1e-12) break;
+    const delta = f / df;
+    phi = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, phi - delta));
+    if (Math.abs(delta) < 1e-11) break;
+  }
+
+  const phi2 = phi * phi;
+  const phi4 = phi2 * phi2;
+  const denom =
+    NE_A0 + phi2 * (NE_A1 + phi2 * (NE_A2 + phi4 * (NE_A3 + phi2 * NE_A4)));
+  const lam = denom !== 0 ? x / denom : 0;
+
+  const lon = Math.max(-180, Math.min(180, (lam * 180) / Math.PI));
+  const lat = Math.max(-90, Math.min(90, (phi * 180) / Math.PI));
+  return [roundCoord5(lon), roundCoord5(lat)];
+}
+
+export function parseSvgPathRings(d: string): [number, number][][] {
+  if (!d) return [];
+  const segments = d.split(/(?=[Mm])/).filter((s) => s.trim().length > 0);
+  const rings: [number, number][][] = [];
+  for (const seg of segments) {
+    const coords: [number, number][] = [];
+    const regex = /(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)/g;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(seg)) !== null) {
+      const x = Number(match[1]);
+      const y = Number(match[2]);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        coords.push([x, y]);
+      }
+    }
+    if (coords.length > 1) {
+      const first = coords[0];
+      const last = coords[coords.length - 1];
+      if (first[0] === last[0] && first[1] === last[1]) {
+        coords.pop();
+      }
+    }
+    if (coords.length >= 3) {
+      rings.push(coords);
+    }
+  }
+  return rings;
+}
+
+export function svgPathsToGeoJsonGeometry(
+  paths: readonly string[],
+  unproject: (pt: readonly [number, number]) => LonLat
+): GisGeometry | null {
+  const polygons: LonLat[][][] = [];
+  for (const d of paths) {
+    const rawRings = parseSvgPathRings(d);
+    if (rawRings.length === 0) continue;
+    const rings: LonLat[][] = [];
+    for (const ring of rawRings) {
+      const converted = ring.map((pt) => unproject(pt));
+      if (converted.length < 3) continue;
+      const first = converted[0];
+      const last = converted[converted.length - 1];
+      if (first[0] !== last[0] || first[1] !== last[1]) {
+        converted.push([first[0], first[1]]);
+      }
+      if (converted.length >= 4) {
+        rings.push(converted);
+      }
+    }
+    if (rings.length > 0) {
+      polygons.push(rings);
+    }
+  }
+
+  if (polygons.length === 0) return null;
+  if (polygons.length === 1) {
+    return {
+      type: 'Polygon',
+      coordinates: polygons[0],
+    };
+  }
+  return {
+    type: 'MultiPolygon',
+    coordinates: polygons,
+  };
+}
+
+export function buildPrefectureGeoJsonGeometry(prefCode: string): GisGeometry | null {
+  const num = Number(prefCode);
+  if (!Number.isInteger(num)) return null;
+  const pref = JAPAN_MAP_PREFECTURES.find((p) => p.code === num);
+  if (!pref) return null;
+  const proj =
+    num === 47 ? JAPAN_MAP_OKINAWA_PROJECTION : JAPAN_MAP_MAINLAND_PROJECTION;
+  return svgPathsToGeoJsonGeometry(pref.paths, (pt) =>
+    unprojectMercatorPoint(pt, proj)
+  );
+}
+
+export function buildCountryGeoJsonGeometry(countryCode: string): GisGeometry | null {
+  const code = countryCode.trim().toUpperCase();
+  if (!code) return null;
+  const country = WORLD_MAP_COUNTRIES.find((c) => c.code === code);
+  if (!country) return null;
+  return svgPathsToGeoJsonGeometry(country.paths, unprojectWorldPoint);
+}
+
+export function buildMunicipalityGeoJsonGeometry(
+  paths: readonly string[],
+  projection: MunicipalityProjection
+): GisGeometry | null {
+  return svgPathsToGeoJsonGeometry(paths, (pt) =>
+    unprojectMercatorPoint(pt, projection)
+  );
+}
+
+function isValidLonLat(coords: unknown): coords is LonLat {
+  return (
+    Array.isArray(coords) &&
+    coords.length >= 2 &&
+    typeof coords[0] === 'number' &&
+    typeof coords[1] === 'number' &&
+    Number.isFinite(coords[0]) &&
+    Number.isFinite(coords[1])
+  );
+}
+
+function isLonLatInRing(point: LonLat, ring: readonly LonLat[]): boolean {
+  if (ring.length < 3) return false;
+  const [px, py] = point;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function isLonLatInPolygonRings(
+  point: LonLat,
+  rings: readonly (readonly LonLat[])[]
+): boolean {
+  if (rings.length === 0) return false;
+  if (!isLonLatInRing(point, rings[0])) return false;
+  for (let i = 1; i < rings.length; i++) {
+    if (isLonLatInRing(point, rings[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function averageLonLatRing(ring: readonly LonLat[]): LonLat | null {
+  if (ring.length === 0) return null;
+  let sumLng = 0;
+  let sumLat = 0;
+  let count = 0;
+  for (const pt of ring) {
+    if (!isValidLonLat(pt)) continue;
+    sumLng += pt[0];
+    sumLat += pt[1];
+    count += 1;
+  }
+  return count > 0 ? [sumLng / count, sumLat / count] : null;
+}
+
+export function getGeometryRepresentativeLonLat(
+  geometry: GisGeometry
+): LonLat | null {
+  const { type, coordinates } = geometry;
+  if (type === 'Point') {
+    return isValidLonLat(coordinates) ? [coordinates[0], coordinates[1]] : null;
+  }
+  if (type === 'MultiPoint') {
+    const pts = Array.isArray(coordinates) ? coordinates : [];
+    const valid = pts.filter(isValidLonLat);
+    return valid.length > 0 ? [valid[0][0], valid[0][1]] : null;
+  }
+  if (type === 'LineString') {
+    const line = Array.isArray(coordinates) ? (coordinates as LonLat[]) : [];
+    const valid = line.filter(isValidLonLat);
+    if (valid.length === 0) return null;
+    const mid = valid[Math.floor(valid.length / 2)];
+    return [mid[0], mid[1]];
+  }
+  if (type === 'MultiLineString') {
+    const lines = Array.isArray(coordinates) ? (coordinates as LonLat[][]) : [];
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue;
+      const valid = line.filter(isValidLonLat);
+      if (valid.length > 0) {
+        const mid = valid[Math.floor(valid.length / 2)];
+        return [mid[0], mid[1]];
+      }
+    }
+    return null;
+  }
+  if (type === 'Polygon') {
+    const rings = Array.isArray(coordinates) ? (coordinates as LonLat[][]) : [];
+    if (rings.length === 0 || !Array.isArray(rings[0])) return null;
+    const avg = averageLonLatRing(rings[0]);
+    if (avg && isLonLatInPolygonRings(avg, rings)) return avg;
+    const bbox = computeGeometryBBox(geometry);
+    if (bbox) {
+      const center: LonLat = [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2];
+      if (isLonLatInPolygonRings(center, rings)) return center;
+    }
+    const first = rings[0].find(isValidLonLat);
+    return first ? [first[0], first[1]] : null;
+  }
+  if (type === 'MultiPolygon') {
+    const polys = Array.isArray(coordinates) ? (coordinates as LonLat[][][]) : [];
+    for (const rings of polys) {
+      if (!Array.isArray(rings) || rings.length === 0 || !Array.isArray(rings[0])) {
+        continue;
+      }
+      const avg = averageLonLatRing(rings[0]);
+      if (avg && isLonLatInPolygonRings(avg, rings)) return avg;
+      const first = rings[0].find(isValidLonLat);
+      if (first) return [first[0], first[1]];
+    }
+    return null;
+  }
+  return null;
+}
+
+function ringShoelaceAbsArea(ring: readonly LonLat[]): number {
+  if (ring.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x1, y1] = ring[i];
+    const [x2, y2] = ring[(i + 1) % ring.length];
+    if (
+      typeof x1 !== 'number' ||
+      typeof y1 !== 'number' ||
+      typeof x2 !== 'number' ||
+      typeof y2 !== 'number'
+    ) {
+      continue;
+    }
+    sum += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(sum) / 2;
+}
+
+export function computeGeometryApproxArea(geometry: GisGeometry): number {
+  const { type, coordinates } = geometry;
+  if (type === 'Polygon') {
+    const rings = Array.isArray(coordinates) ? (coordinates as LonLat[][]) : [];
+    return rings[0] ? ringShoelaceAbsArea(rings[0]) : 0;
+  }
+  if (type === 'MultiPolygon') {
+    const polys = Array.isArray(coordinates) ? (coordinates as LonLat[][][]) : [];
+    let total = 0;
+    for (const rings of polys) {
+      if (Array.isArray(rings) && rings[0]) {
+        total += ringShoelaceAbsArea(rings[0]);
+      }
+    }
+    return total;
+  }
+  return 0;
+}
+
+function sampleRingOrLinePoints(
+  points: readonly LonLat[],
+  maxPoints: number,
+  includeMidpoints = false
+): LonLat[] {
+  const valid = points.filter(isValidLonLat);
+  if (valid.length === 0) return [];
+  const expanded: LonLat[] = [];
+  if (includeMidpoints && valid.length >= 2 && valid.length <= 200) {
+    for (let i = 0; i < valid.length; i++) {
+      expanded.push(valid[i]);
+      if (i + 1 < valid.length) {
+        expanded.push([
+          (valid[i][0] + valid[i + 1][0]) / 2,
+          (valid[i][1] + valid[i + 1][1]) / 2,
+        ]);
+      }
+    }
+  } else {
+    expanded.push(...valid);
+  }
+  if (expanded.length <= maxPoints) return expanded;
+  const step = Math.ceil(expanded.length / maxPoints);
+  const sampled: LonLat[] = [];
+  for (let i = 0; i < expanded.length; i += step) {
+    sampled.push(expanded[i]);
+  }
+  return sampled;
+}
+
+function extractGeometrySampleLonLats(
+  geometry: GisGeometry,
+  maxTotal = 400
+): LonLat[] {
+  const { type, coordinates } = geometry;
+  if (type === 'Point') {
+    return isValidLonLat(coordinates) ? [[coordinates[0], coordinates[1]]] : [];
+  }
+  if (type === 'MultiPoint') {
+    const pts = Array.isArray(coordinates) ? (coordinates as LonLat[]) : [];
+    return sampleRingOrLinePoints(pts, maxTotal, false);
+  }
+  if (type === 'LineString') {
+    const line = Array.isArray(coordinates) ? (coordinates as LonLat[]) : [];
+    return sampleRingOrLinePoints(line, maxTotal, true);
+  }
+  if (type === 'MultiLineString') {
+    const lines = Array.isArray(coordinates) ? (coordinates as LonLat[][]) : [];
+    const perLine = Math.max(10, Math.floor(maxTotal / Math.max(1, lines.length)));
+    const result: LonLat[] = [];
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue;
+      result.push(...sampleRingOrLinePoints(line, perLine, true));
+      if (result.length >= maxTotal) break;
+    }
+    return result.slice(0, maxTotal);
+  }
+  if (type === 'Polygon') {
+    const rings = Array.isArray(coordinates) ? (coordinates as LonLat[][]) : [];
+    const outer = Array.isArray(rings[0]) ? rings[0] : [];
+    return sampleRingOrLinePoints(outer, maxTotal, false);
+  }
+  if (type === 'MultiPolygon') {
+    const polys = Array.isArray(coordinates) ? (coordinates as LonLat[][][]) : [];
+    const perPoly = Math.max(10, Math.floor(maxTotal / Math.max(1, polys.length)));
+    const result: LonLat[] = [];
+    for (const rings of polys) {
+      if (!Array.isArray(rings) || !Array.isArray(rings[0])) continue;
+      result.push(...sampleRingOrLinePoints(rings[0], perPoly, false));
+      if (result.length >= maxTotal) break;
+    }
+    return result.slice(0, maxTotal);
+  }
+  return [];
+}
+
+function isLonLatInPolygonGeometry(point: LonLat, polygon: GisGeometry): boolean {
+  if (polygon.type === 'Polygon') {
+    const rings = Array.isArray(polygon.coordinates)
+      ? (polygon.coordinates as LonLat[][])
+      : [];
+    return isLonLatInPolygonRings(point, rings);
+  }
+  if (polygon.type === 'MultiPolygon') {
+    const polys = Array.isArray(polygon.coordinates)
+      ? (polygon.coordinates as LonLat[][][])
+      : [];
+    return polys.some(
+      (rings) => Array.isArray(rings) && isLonLatInPolygonRings(point, rings)
+    );
+  }
+  return false;
+}
+
+export function isGeometryContainedInPolygon(
+  target: GisGeometry,
+  polygon: GisGeometry,
+  polygonBBox?: GisBBox | null
+): boolean {
+  if (polygon.type !== 'Polygon' && polygon.type !== 'MultiPolygon') {
+    return false;
+  }
+  const polyBBox = polygonBBox ?? computeGeometryBBox(polygon);
+  const targetBBox = computeGeometryBBox(target);
+  if (polyBBox && targetBBox && !bboxesIntersect(polyBBox, targetBBox)) {
+    return false;
+  }
+
+  const rep = getGeometryRepresentativeLonLat(target);
+  if (rep && isLonLatInPolygonGeometry(rep, polygon)) {
+    return true;
+  }
+
+  const samples = extractGeometrySampleLonLats(target);
+  for (const pt of samples) {
+    if (isLonLatInPolygonGeometry(pt, polygon)) {
+      return true;
+    }
+  }
+
+  if (target.type === 'Polygon' || target.type === 'MultiPolygon') {
+    const polyRep = getGeometryRepresentativeLonLat(polygon);
+    if (polyRep && isLonLatInPolygonGeometry(polyRep, target)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export interface TodoContainedGisFeature {
+  layer: GisLayer;
+  feature: GisFeature;
+  label: string;
+  checkKey: string;
+  completed: boolean;
+}
+
+export function getContainedSyncFeaturesForTodo(
+  todo: Pick<TodoItem, 'id' | 'geometry' | 'geometryBBox'>,
+  layers: readonly GisLayer[],
+  completedCheckKeys?: ReadonlySet<string>,
+  options?: { syncOnly?: boolean; visibleOnly?: boolean }
+): TodoContainedGisFeature[] {
+  const geom = todo.geometry;
+  if (!geom || (geom.type !== 'Polygon' && geom.type !== 'MultiPolygon')) {
+    return [];
+  }
+  const polyBBox = todo.geometryBBox ?? computeGeometryBBox(geom);
+  if (!polyBBox) return [];
+
+  const syncOnly = options?.syncOnly !== false;
+  const visibleOnly = options?.visibleOnly !== false;
+  const results: TodoContainedGisFeature[] = [];
+
+  for (const layer of layers) {
+    if (visibleOnly && !layer.visible) continue;
+    if (syncOnly && !layer.todoSyncEnabled) continue;
+    if (isTownBlockGisLayer(layer)) continue;
+
+    for (const feature of layer.features) {
+      if (!feature.id) continue;
+      if (feature.properties?.todoId === todo.id) continue;
+      if (!isGeometryContainedInPolygon(feature.geometry, geom, polyBBox)) {
+        continue;
+      }
+      const label =
+        getFeatureLabel(feature, layer.labelProperty) ||
+        getFeatureLabel(feature, layer.todoMatchProperty) ||
+        String(feature.properties?.name ?? '').trim() ||
+        feature.id;
+      const checkKey = makeTodoFeatureCheckKey(todo.id, layer.id, feature.id);
+      results.push({
+        layer,
+        feature,
+        label,
+        checkKey,
+        completed: completedCheckKeys ? completedCheckKeys.has(checkKey) : false,
+      });
+    }
+  }
+
+  return results;
 }

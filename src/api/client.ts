@@ -10,10 +10,12 @@ import type {
   MoveKanbanTodoInput,
   ProjectDetail,
   ProjectSummary,
+  SetTodoFeatureCheckInput,
   UpdateGisLayerInput,
   UpdateProjectInput,
   UpdateUserInput,
   UpsertAreaRecordInput,
+  UserSnapshot,
 } from '../shared/types.ts';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -195,6 +197,21 @@ export async function moveKanbanTodo(
   return data.project;
 }
 
+export async function setTodoFeatureCheck(
+  projectId: string,
+  todoId: string,
+  input: SetTodoFeatureCheckInput
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/todos/${encodeURIComponent(todoId)}/feature-checks`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
 export async function bulkDeleteProjectTodos(
   projectId: string,
   input: BulkDeleteTodosInput
@@ -298,4 +315,49 @@ export async function fetchLoaTownBlocks(
   return requestJson<LoaTownBlocksResponse>(
     `/api/loa/towns?${params.toString()}`
   );
+}
+
+export async function addTodoSubTodo(
+  projectId: string,
+  todoId: string,
+  input: { title: string; actor?: UserSnapshot | null }
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/todos/${encodeURIComponent(todoId)}/subtodos`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
+export async function updateTodoSubTodo(
+  projectId: string,
+  todoId: string,
+  subTodoId: string,
+  input: { title?: string; completed?: boolean; actor?: UserSnapshot | null }
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/todos/${encodeURIComponent(todoId)}/subtodos/${encodeURIComponent(subTodoId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }
+  );
+  return data.project;
+}
+
+export async function deleteTodoSubTodo(
+  projectId: string,
+  todoId: string,
+  subTodoId: string
+): Promise<ProjectDetail> {
+  const data = await requestJson<{ project: ProjectDetail }>(
+    `/api/projects/${encodeURIComponent(projectId)}/todos/${encodeURIComponent(todoId)}/subtodos/${encodeURIComponent(subTodoId)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+  return data.project;
 }

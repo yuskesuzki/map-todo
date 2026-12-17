@@ -15,10 +15,13 @@ import type {
   AreaTodoSettingInput,
   GisBBox,
   GisFeature,
+  GisGeometry,
   GisGeometryType,
   GisStorageType,
   KanbanColumnInput,
   MapType,
+  SubTodoInput,
+  TodoGeometrySource,
   UpsertAreaTodoInput,
   UserSnapshot,
 } from '../src/shared/types.ts';
@@ -39,6 +42,7 @@ import {
 } from './agentService.ts';
 import { geocodeJapaneseAddress } from './geocoder.ts';
 import {
+  addTodoSubTodo,
   bulkDeleteProjectTodos,
   createGisLayer,
   createProjectAsync,
@@ -46,6 +50,7 @@ import {
   deleteGisLayer,
   deleteGisLayerFeature,
   deleteProject,
+  deleteTodoSubTodo,
   exportGisLayerFlatGeobuf,
   getDefaultDataDir,
   getProject,
@@ -55,6 +60,9 @@ import {
   listProjects,
   moveKanbanTodo,
   queryGisLayerFeatures,
+  setTodoFeatureCheck,
+  updateTodoSubTodo,
+  syncFeatureChecksForCompletedTodosAsync,
   updateGisLayer,
   updateProject,
   upsertAreaRecord,
@@ -127,6 +135,93 @@ function parseUserSnapshotBody(
   };
 }
 
+const VALID_TODO_GEOMETRY_SOURCES = new Set<TodoGeometrySource>([
+  'prefecture',
+  'country',
+  'municipality',
+  'town',
+  'point',
+  'gis_feature',
+  'custom',
+]);
+
+function parseTodoGeometryFields(obj: {
+  geometry?: unknown;
+  geometrySource?: unknown;
+}):
+  | {
+      ok: true;
+      geometry?: GisGeometry | null;
+      geometrySource?: TodoGeometrySource | null;
+    }
+  | { ok: false; error: string } {
+  let geometry: GisGeometry | null | undefined;
+  if (obj.geometry !== undefined) {
+    if (obj.geometry === null) {
+      geometry = null;
+    } else {
+      const normalized = normalizeGeometry(obj.geometry);
+      if (!normalized) {
+        return { ok: false, error: 'ToDo項目のジオメトリが不正です' };
+      }
+      geometry = normalized;
+    }
+  }
+
+  let geometrySource: TodoGeometrySource | null | undefined;
+  if (obj.geometrySource !== undefined) {
+    if (obj.geometrySource === null || obj.geometrySource === '') {
+      geometrySource = null;
+    } else if (
+      typeof obj.geometrySource === 'string' &&
+      VALID_TODO_GEOMETRY_SOURCES.has(obj.geometrySource as TodoGeometrySource)
+    ) {
+      geometrySource = obj.geometrySource as TodoGeometrySource;
+    } else {
+      return { ok: false, error: 'ToDo項目のジオメトリ由来が不正です' };
+    }
+  }
+
+  return { ok: true, geometry, geometrySource };
+}
+
+function parseSubTodosField(raw: unknown):
+  | { ok: true; subTodos?: SubTodoInput[] }
+  | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: '子ToDo項目の形式が不正です' };
+  }
+  if (raw.length > 200) {
+    return { ok: false, error: '子ToDo項目は1つのToDoにつき200件までです' };
+  }
+  const subTodos: SubTodoInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: '子ToDo項目の形式が不正です' };
+    }
+    const obj = item as { id?: unknown; title?: unknown; completed?: unknown };
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    if (!title) {
+      return { ok: false, error: '子ToDo項目のタイトルは必須です' };
+    }
+    if (title.length > 100) {
+      return { ok: false, error: '子ToDo項目のタイトルは100文字以内で入力してください' };
+    }
+    if (obj.completed !== undefined && typeof obj.completed !== 'boolean') {
+      return { ok: false, error: '子ToDo項目の完了フラグが不正です' };
+    }
+    subTodos.push({
+      id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined,
+      title,
+      ...(obj.completed !== undefined ? { completed: obj.completed } : {}),
+    });
+  }
+  return { ok: true, subTodos };
+}
+
 function parseTodosBody(
   raw: unknown
 ): { ok: true; todos?: UpsertAreaTodoInput[] } | { ok: false; error: string } {
@@ -153,6 +248,8 @@ function parseTodosBody(
       completedBy?: unknown;
       kanbanColumnId?: unknown;
       kanbanOrder?: unknown;
+      geometry?: unknown;
+      geometrySource?: unknown;
     };
     const title = typeof obj.title === 'string' ? obj.title.trim() : '';
     if (!title) {
@@ -217,6 +314,16 @@ function parseTodosBody(
     if (!parsedCompletedBy.ok) {
       return { ok: false, error: parsedCompletedBy.error };
     }
+    const parsedGeometry = parseTodoGeometryFields(obj);
+    if (!parsedGeometry.ok) {
+      return { ok: false, error: parsedGeometry.error };
+    }
+    const parsedSubTodos = parseSubTodosField(
+      (obj as { subTodos?: unknown }).subTodos
+    );
+    if (!parsedSubTodos.ok) {
+      return { ok: false, error: parsedSubTodos.error };
+    }
     todos.push({
       id: typeof obj.id === 'string' ? obj.id : undefined,
       title,
@@ -230,6 +337,15 @@ function parseTodosBody(
           ? obj.kanbanColumnId.trim()
           : undefined,
       kanbanOrder: typeof obj.kanbanOrder === 'number' ? obj.kanbanOrder : undefined,
+      ...(parsedGeometry.geometry !== undefined
+        ? { geometry: parsedGeometry.geometry }
+        : {}),
+      ...(parsedGeometry.geometrySource !== undefined
+        ? { geometrySource: parsedGeometry.geometrySource }
+        : {}),
+      ...(parsedSubTodos.subTodos !== undefined
+        ? { subTodos: parsedSubTodos.subTodos }
+        : {}),
     });
   }
 
@@ -312,6 +428,8 @@ function parseAreaSettingsBody(
           areaPath?: unknown;
           targetDate?: unknown;
           kanbanColumnId?: unknown;
+          geometry?: unknown;
+          geometrySource?: unknown;
         };
         const title = typeof todoObj.title === 'string' ? todoObj.title.trim() : '';
         if (!title) {
@@ -375,6 +493,16 @@ function parseAreaSettingsBody(
         if (todoObj.kanbanColumnId !== undefined && typeof todoObj.kanbanColumnId !== 'string') {
           return { ok: false, error: 'ToDo項目のカンバン列IDが不正です' };
         }
+        const parsedGeometry = parseTodoGeometryFields(todoObj);
+        if (!parsedGeometry.ok) {
+          return { ok: false, error: parsedGeometry.error };
+        }
+        const parsedSubTodos = parseSubTodosField(
+          (todoObj as { subTodos?: unknown }).subTodos
+        );
+        if (!parsedSubTodos.ok) {
+          return { ok: false, error: parsedSubTodos.error };
+        }
         todos.push({
           id: typeof todoObj.id === 'string' ? todoObj.id : undefined,
           title,
@@ -385,6 +513,15 @@ function parseAreaSettingsBody(
             typeof todoObj.kanbanColumnId === 'string' && todoObj.kanbanColumnId.trim()
               ? todoObj.kanbanColumnId.trim()
               : undefined,
+          ...(parsedGeometry.geometry !== undefined
+            ? { geometry: parsedGeometry.geometry }
+            : {}),
+          ...(parsedGeometry.geometrySource !== undefined
+            ? { geometrySource: parsedGeometry.geometrySource }
+            : {}),
+          ...(parsedSubTodos.subTodos !== undefined
+            ? { subTodos: parsedSubTodos.subTodos }
+            : {}),
         });
       }
     }
@@ -556,8 +693,18 @@ async function handleUpsertArea(c: Context, dataDir: string, id: string, areaCod
   if (result.status === 'invalid_area') {
     return c.json({ error: '指定されたエリアコードは対象地図に存在しません' }, 400);
   }
+  const completedTodoIds = (
+    result.project.records[areaCode]?.todos ?? []
+  )
+    .filter((t) => t.completed)
+    .map((t) => t.id);
+  const syncedProject =
+    completedTodoIds.length > 0
+      ? (await syncFeatureChecksForCompletedTodosAsync(dataDir, id, completedTodoIds)) ??
+        (await hydrateProjectExternalGisLayers(dataDir, result.project))
+      : await hydrateProjectExternalGisLayers(dataDir, result.project);
   return c.json({
-    project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+    project: syncedProject,
   });
 }
 
@@ -578,8 +725,18 @@ async function handleDeleteArea(
   if (result.status === 'invalid_area') {
     return c.json({ error: '指定されたエリアコードは対象地図に存在しません' }, 400);
   }
+  const completedTodoIds = (
+    result.project.records[areaCode]?.todos ?? []
+  )
+    .filter((t) => t.completed)
+    .map((t) => t.id);
+  const syncedProject =
+    completedTodoIds.length > 0
+      ? (await syncFeatureChecksForCompletedTodosAsync(dataDir, id, completedTodoIds)) ??
+        (await hydrateProjectExternalGisLayers(dataDir, result.project))
+      : await hydrateProjectExternalGisLayers(dataDir, result.project);
   return c.json({
-    project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+    project: syncedProject,
   });
 }
 
@@ -1088,9 +1245,148 @@ export function createApp(
     if (result.status === 'invalid_column') {
       return c.json({ error: '指定されたカンバン列が見つかりません' }, 400);
     }
+    const targetCol = result.project.kanbanColumns.find(
+      (col) => col.id === targetColumnId
+    );
+    const syncedProject = targetCol?.isDone
+      ? (await syncFeatureChecksForCompletedTodosAsync(dataDir, id, [todoId])) ??
+        (await hydrateProjectExternalGisLayers(dataDir, result.project))
+      : await hydrateProjectExternalGisLayers(dataDir, result.project);
     return c.json({
-      project: await hydrateProjectExternalGisLayers(dataDir, result.project),
+      project: syncedProject,
     });
+  });
+
+  app.put('/api/projects/:id/todos/:todoId/feature-checks', async (c) => {
+    const id = c.req.param('id');
+    const todoId = c.req.param('todoId');
+    if (!isValidProjectId(id) || !todoId) {
+      return c.json({ error: '対象が見つかりません' }, 404);
+    }
+
+    let body: {
+      layerId?: unknown;
+      featureId?: unknown;
+      completed?: unknown;
+      actor?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+
+    const layerId = typeof body.layerId === 'string' ? body.layerId.trim() : '';
+    const featureId = typeof body.featureId === 'string' ? body.featureId.trim() : '';
+    if (!layerId || !featureId) {
+      return c.json({ error: 'layerId と featureId は必須です' }, 400);
+    }
+    if (typeof body.completed !== 'boolean') {
+      return c.json({ error: 'completed は真偽値で指定してください' }, 400);
+    }
+    const parsedActor = parseUserSnapshotBody(body.actor);
+    if (!parsedActor.ok) {
+      return c.json({ error: parsedActor.error }, 400);
+    }
+
+    const result = await setTodoFeatureCheck(dataDir, id, todoId, {
+      layerId,
+      featureId,
+      completed: body.completed,
+      actor: parsedActor.value,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: '対象のプロジェクト・ToDo・または地物が見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
+  });
+
+  app.post('/api/projects/:id/todos/:todoId/subtodos', async (c) => {
+    const id = c.req.param('id');
+    const todoId = c.req.param('todoId');
+    if (!isValidProjectId(id) || !todoId) {
+      return c.json({ error: '対象が見つかりません' }, 404);
+    }
+    let body: { title?: unknown; actor?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!title) {
+      return c.json({ error: '子ToDo項目のタイトルは必須です' }, 400);
+    }
+    if (title.length > 100) {
+      return c.json({ error: '子ToDo項目のタイトルは100文字以内で入力してください' }, 400);
+    }
+    const parsedActor = parseUserSnapshotBody(body.actor);
+    if (!parsedActor.ok) {
+      return c.json({ error: parsedActor.error }, 400);
+    }
+    const result = await addTodoSubTodo(dataDir, id, todoId, {
+      title,
+      actor: parsedActor.value,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: '対象のプロジェクトまたはToDoが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project }, 201);
+  });
+
+  app.patch('/api/projects/:id/todos/:todoId/subtodos/:subTodoId', async (c) => {
+    const id = c.req.param('id');
+    const todoId = c.req.param('todoId');
+    const subTodoId = c.req.param('subTodoId');
+    if (!isValidProjectId(id) || !todoId || !subTodoId) {
+      return c.json({ error: '対象が見つかりません' }, 404);
+    }
+    let body: { title?: unknown; completed?: unknown; actor?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: '不正なJSONリクエストです' }, 400);
+    }
+    let title: string | undefined;
+    if (body.title !== undefined) {
+      if (typeof body.title !== 'string' || !body.title.trim()) {
+        return c.json({ error: '子ToDo項目のタイトルは必須です' }, 400);
+      }
+      if (body.title.trim().length > 100) {
+        return c.json({ error: '子ToDo項目のタイトルは100文字以内で入力してください' }, 400);
+      }
+      title = body.title.trim();
+    }
+    if (body.completed !== undefined && typeof body.completed !== 'boolean') {
+      return c.json({ error: 'completed は真偽値で指定してください' }, 400);
+    }
+    const parsedActor = parseUserSnapshotBody(body.actor);
+    if (!parsedActor.ok) {
+      return c.json({ error: parsedActor.error }, 400);
+    }
+    const result = await updateTodoSubTodo(dataDir, id, todoId, subTodoId, {
+      title,
+      completed: typeof body.completed === 'boolean' ? body.completed : undefined,
+      actor: parsedActor.value,
+    });
+    if (result.status === 'not_found') {
+      return c.json({ error: '対象のプロジェクト・ToDo・または子ToDoが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
+  });
+
+  app.delete('/api/projects/:id/todos/:todoId/subtodos/:subTodoId', async (c) => {
+    const id = c.req.param('id');
+    const todoId = c.req.param('todoId');
+    const subTodoId = c.req.param('subTodoId');
+    if (!isValidProjectId(id) || !todoId || !subTodoId) {
+      return c.json({ error: '対象が見つかりません' }, 404);
+    }
+    const result = await deleteTodoSubTodo(dataDir, id, todoId, subTodoId);
+    if (result.status === 'not_found') {
+      return c.json({ error: '対象のプロジェクト・ToDo・または子ToDoが見つかりません' }, 404);
+    }
+    return c.json({ project: result.project });
   });
 
   app.put('/api/projects/:id/areas/:code', async (c) => {

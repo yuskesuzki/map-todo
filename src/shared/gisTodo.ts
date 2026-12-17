@@ -10,8 +10,10 @@ import type {
   AreaRecord,
   AreaSettingInput,
   GisFeature,
+  GisGeometry,
   GisLayer,
   MapType,
+  TodoGeometrySource,
 } from './types.ts';
 
 type Ring = Array<[number, number]>;
@@ -309,6 +311,8 @@ export function buildMergedAreaSettingsForGisTodos(
     memo: string;
     subAreaPath?: string;
     featureId?: string;
+    geometry?: GisGeometry | null;
+    geometrySource?: TodoGeometrySource | null;
   }>,
   existingRecords: Record<string, AreaRecord>
 ): {
@@ -320,7 +324,14 @@ export function buildMergedAreaSettingsForGisTodos(
 } {
   const grouped = new Map<
     string,
-    Array<{ title: string; memo: string; subAreaPath?: string; featureId?: string }>
+    Array<{
+      title: string;
+      memo: string;
+      subAreaPath?: string;
+      featureId?: string;
+      geometry?: GisGeometry | null;
+      geometrySource?: TodoGeometrySource | null;
+    }>
   >();
   for (const item of items) {
     const trimmedTitle = item.title.trim().slice(0, 200);
@@ -335,6 +346,10 @@ export function buildMergedAreaSettingsForGisTodos(
       memo: item.memo.trim().slice(0, 1000),
       ...(item.subAreaPath ? { subAreaPath: item.subAreaPath } : {}),
       featureId: item.featureId,
+      ...(item.geometry !== undefined ? { geometry: item.geometry } : {}),
+      ...(item.geometrySource !== undefined
+        ? { geometrySource: item.geometrySource }
+        : {}),
     });
   }
 
@@ -383,6 +398,10 @@ export function buildMergedAreaSettingsForGisTodos(
         title: add.title,
         memo: add.memo,
         ...(add.subAreaPath ? { subAreaPath: add.subAreaPath } : {}),
+        ...(add.geometry !== undefined ? { geometry: add.geometry } : {}),
+        ...(add.geometrySource !== undefined
+          ? { geometrySource: add.geometrySource }
+          : {}),
       });
       addedCount++;
       addedForArea++;

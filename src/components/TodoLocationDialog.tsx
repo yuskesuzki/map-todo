@@ -21,12 +21,35 @@ import {
   getGeocodeLevelLabel,
   type GeocodingResult,
 } from '../api/geocoder.ts';
+import {
+  loadPrefectureMunicipalityMap,
+  type MunicipalityProjection,
+  type PrefectureMunicipalityMapData,
+} from '../data/municipalities/loader.ts';
 import { normalizeSubAreaPath } from '../shared/areas.ts';
 import { PRESET_COLORS } from '../shared/colors.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
-import { getFeatureLabel } from '../shared/gis.ts';
-import type { GisFeature, GisLayer, ProjectDetail } from '../shared/types.ts';
-import { OsmCoordinatePickerMap } from './OsmCoordinatePickerMap.tsx';
+import {
+  buildCountryGeoJsonGeometry,
+  buildMunicipalityGeoJsonGeometry,
+  buildPrefectureGeoJsonGeometry,
+  buildTodoFeatureCheckSet,
+  getContainedSyncFeaturesForTodo,
+  getFeatureLabel,
+} from '../shared/gis.ts';
+import { PREFECTURES } from '../shared/prefectures.ts';
+import { WORLD_COUNTRIES } from '../shared/worldCountries.ts';
+import type {
+  GisFeature,
+  GisGeometry,
+  GisLayer,
+  ProjectDetail,
+  TodoGeometrySource,
+} from '../shared/types.ts';
+import {
+  OsmCoordinatePickerMap,
+  type MapOverlayFeatureItem,
+} from './OsmCoordinatePickerMap.tsx';
 
 export interface TodoLocationTarget {
   todoId: string;
@@ -100,9 +123,52 @@ export function TodoLocationDialog({
   const [selectedLayerId, setSelectedLayerId] = useState('');
   const [newLayerName, setNewLayerName] = useState('ToDo位置情報');
   const [newLayerColor, setNewLayerColor] = useState('#ef4444');
+  const [locationTab, setLocationTab] = useState<'point' | 'area' | 'gis_feature'>('point');
+  const [alsoSaveToGisLayer, setAlsoSaveToGisLayer] = useState(false);
+  const [pickLayerId, setPickLayerId] = useState('');
+  const [pickFeatureId, setPickFeatureId] = useState('');
+
+  const [selectedAreaCode, setSelectedAreaCode] = useState('');
+  const [selectedMuniCode, setSelectedMuniCode] = useState('');
+  const [areaMuniMap, setAreaMuniMap] =
+    useState<PrefectureMunicipalityMapData | null>(null);
+  const [areaMuniLoading, setAreaMuniLoading] = useState(false);
+  const [applyMuniSubArea, setApplyMuniSubArea] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [showGeometryPreview, setShowGeometryPreview] = useState(true);
+
+  const currentTodo = useMemo(() => {
+    if (!target) return undefined;
+    return project.records[target.areaCode]?.todos.find(
+      (t) => t.id === target.todoId
+    );
+  }, [project.records, target]);
+
+  const containedOverlayFeatures = useMemo<MapOverlayFeatureItem[]>(() => {
+    if (!currentTodo?.geometry) return [];
+    const checkSet = buildTodoFeatureCheckSet(project.todoFeatureChecks);
+    const doneColor = project.kanbanColumns.find((c) => c.isDone)?.color;
+    const contained = getContainedSyncFeaturesForTodo(
+      currentTodo,
+      project.gisLayers,
+      checkSet
+    );
+    return contained.map((item) => ({
+      feature: item.feature,
+      completed: item.completed,
+      color:
+        item.completed || currentTodo.completed
+          ? doneColor || item.layer.completedColor
+          : item.layer.color,
+    }));
+  }, [
+    currentTodo,
+    project.gisLayers,
+    project.todoFeatureChecks,
+    project.kanbanColumns,
+  ]);
 
   useEffect(() => {
     if (!target) {
@@ -123,8 +189,20 @@ export function TodoLocationDialog({
     setGeocodeError(null);
     setSaveError(null);
     setPreviewResult(null);
+    setLocationTab('point');
+    setAlsoSaveToGisLayer(Boolean(match));
+    setSelectedAreaCode(target.areaCode);
+    setSelectedMuniCode('');
+    setApplyMuniSubArea(!currentTodo?.subAreaPath);
 
     if (
+      currentTodo?.geometry?.type === 'Point' &&
+      Array.isArray(currentTodo.geometry.coordinates)
+    ) {
+      const [lng, lat] = currentTodo.geometry.coordinates as [number, number];
+      setManualLng(String(lng));
+      setManualLat(String(lat));
+    } else if (
       match?.feature.geometry.type === 'Point' &&
       Array.isArray(match.feature.geometry.coordinates)
     ) {
@@ -139,13 +217,18 @@ export function TodoLocationDialog({
     if (project.gisLayers.length > 0) {
       setLayerMode('existing');
       setSelectedLayerId(match?.layer.id ?? project.gisLayers[0].id);
+      setPickLayerId(project.gisLayers[0].id);
+      setPickFeatureId(project.gisLayers[0].features[0]?.id ?? '');
     } else {
       setLayerMode('new');
       setSelectedLayerId('');
+      setPickLayerId('');
+      setPickFeatureId('');
     }
     setNewLayerName('ToDo位置情報');
     setNewLayerColor(PRESET_COLORS[0]?.value ?? '#ef4444');
-  }, [target, project.gisLayers]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target?.todoId]);
 
   useEffect(() => {
     if (!target) {
@@ -160,12 +243,114 @@ export function TodoLocationDialog({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [target, submitting, geocoding, onClose]);
 
-  const currentTodo = useMemo(() => {
-    if (!target) return undefined;
-    return project.records[target.areaCode]?.todos.find(
-      (t) => t.id === target.todoId
-    );
-  }, [project.records, target]);
+  useEffect(() => {
+    if (!target || project.mapType !== 'japan' || !selectedAreaCode) {
+      setAreaMuniMap(null);
+      return;
+    }
+    let cancelled = false;
+    setAreaMuniLoading(true);
+    loadPrefectureMunicipalityMap(selectedAreaCode)
+      .then((data) => {
+        if (!cancelled) {
+          setAreaMuniMap(data);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAreaMuniMap(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAreaMuniLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [target, project.mapType, selectedAreaCode]);
+
+  const areaMunicipalityOptions = useMemo(() => {
+    if (project.mapType !== 'japan' || !areaMuniMap) return [];
+    const seen = new Set<string>();
+    const list: Array<{
+      code: string;
+      name: string;
+      paths: string[];
+      projection: MunicipalityProjection;
+    }> = [];
+    const pushMuni = (
+      m: { code: string; name: string; paths: string[] },
+      proj?: MunicipalityProjection
+    ) => {
+      if (!proj || seen.has(m.code)) return;
+      seen.add(m.code);
+      list.push({ code: m.code, name: m.name, paths: m.paths, projection: proj });
+    };
+    if (areaMuniMap.views && areaMuniMap.views.length > 0) {
+      for (const view of areaMuniMap.views) {
+        if (view.id === 'all') continue;
+        const proj = view.projection ?? areaMuniMap.projection;
+        for (const m of view.municipalities) {
+          pushMuni(m, proj);
+        }
+      }
+    } else if (areaMuniMap.projection) {
+      for (const m of areaMuniMap.municipalities) {
+        pushMuni(m, areaMuniMap.projection);
+      }
+    }
+    return list;
+  }, [project.mapType, areaMuniMap]);
+
+  useEffect(() => {
+    if (
+      project.mapType !== 'japan' ||
+      !currentTodo?.subAreaPath ||
+      areaMunicipalityOptions.length === 0 ||
+      selectedMuniCode
+    ) {
+      return;
+    }
+    const firstSeg = currentTodo.subAreaPath.split('/')[0]?.trim();
+    if (!firstSeg) return;
+    const matched = areaMunicipalityOptions.find((m) => m.name === firstSeg);
+    if (matched) {
+      setSelectedMuniCode(matched.code);
+    }
+  }, [
+    project.mapType,
+    currentTodo?.subAreaPath,
+    areaMunicipalityOptions,
+    selectedMuniCode,
+  ]);
+
+  const selectedAreaMunicipality = useMemo(
+    () => areaMunicipalityOptions.find((m) => m.code === selectedMuniCode) ?? null,
+    [areaMunicipalityOptions, selectedMuniCode]
+  );
+
+  const areaPreviewGeometry = useMemo<GisGeometry | null>(() => {
+    if (!selectedAreaCode) return null;
+    if (project.mapType === 'world') {
+      return buildCountryGeoJsonGeometry(selectedAreaCode);
+    }
+    if (selectedAreaMunicipality) {
+      return buildMunicipalityGeoJsonGeometry(
+        selectedAreaMunicipality.paths,
+        selectedAreaMunicipality.projection
+      );
+    }
+    return buildPrefectureGeoJsonGeometry(selectedAreaCode);
+  }, [project.mapType, selectedAreaCode, selectedAreaMunicipality]);
+
+  const areaPreviewSource: TodoGeometrySource =
+    project.mapType === 'world'
+      ? 'country'
+      : selectedAreaMunicipality
+      ? 'municipality'
+      : 'prefecture';
 
   const suggestedSubAreaPath = useMemo(() => {
     if (!previewResult || !target) return '';
@@ -218,8 +403,118 @@ export function TodoLocationDialog({
     parsedLng >= -180 &&
     parsedLng <= 180;
 
+  const saveTodoGeometryDirect = async (
+    baseProject: ProjectDetail,
+    geometry: GisGeometry | null,
+    geometrySource: TodoGeometrySource | null,
+    nextSubAreaPath?: string
+  ): Promise<ProjectDetail> => {
+    const targetRecord = baseProject.records[target.areaCode];
+    if (!targetRecord) return baseProject;
+    return saveAreaRecord(baseProject.id, target.areaCode, {
+      updatedAt: targetRecord.updatedAt || getLocalDateTimeInputValue(),
+      memo: targetRecord.memo ?? '',
+      color: targetRecord.color ?? null,
+      isTarget: targetRecord.isTarget ?? false,
+      targetDate: targetRecord.targetDate ?? null,
+      manualCompleted: targetRecord.manualCompleted ?? false,
+      updatedBy: targetRecord.updatedBy ?? null,
+      todos: targetRecord.todos.map((t) => ({
+        id: t.id,
+        title: t.title,
+        completed: t.completed,
+        memo: t.memo,
+        subAreaPath:
+          t.id === target.todoId && nextSubAreaPath
+            ? nextSubAreaPath
+            : t.subAreaPath ?? '',
+        targetDate: t.targetDate ?? null,
+        completedBy: t.completed ? t.completedBy ?? null : null,
+        kanbanColumnId: t.kanbanColumnId,
+        kanbanOrder: t.kanbanOrder,
+        ...(t.id === target.todoId
+          ? { geometry, geometrySource }
+          : t.geometry !== undefined
+          ? { geometry: t.geometry, geometrySource: t.geometrySource ?? null }
+          : {}),
+      })),
+    });
+  };
+
+  const selectablePickLayers = project.gisLayers.filter((l) => l.features.length > 0);
+  const activePickLayer =
+    selectablePickLayers.find((l) => l.id === pickLayerId) ??
+    selectablePickLayers[0] ??
+    null;
+  const resolvedPickFeatureId =
+    activePickLayer?.features.some((f) => f.id === pickFeatureId)
+      ? pickFeatureId
+      : activePickLayer?.features[0]?.id ?? '';
+  const selectedPickFeature = activePickLayer?.features.find(
+    (f) => f.id === resolvedPickFeatureId
+  );
+
   const handleSave = async () => {
     setSaveError(null);
+
+    if (locationTab === 'area') {
+      if (!areaPreviewGeometry) {
+        setSaveError('関連づけるエリアを選択してください');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const nextSubArea =
+          project.mapType === 'japan' &&
+          selectedAreaMunicipality &&
+          applyMuniSubArea
+            ? selectedAreaMunicipality.name
+            : undefined;
+        const updated = await saveTodoGeometryDirect(
+          project,
+          areaPreviewGeometry,
+          areaPreviewSource,
+          nextSubArea
+        );
+        onProjectUpdated(updated);
+        onClose();
+      } catch (err) {
+        setSaveError(
+          err instanceof Error ? err.message : 'エリアジオメトリの保存に失敗しました'
+        );
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (locationTab === 'gis_feature') {
+      const pickedFeat = activePickLayer?.features.find(
+        (f) => f.id === resolvedPickFeatureId
+      );
+      if (!pickedFeat) {
+        setSaveError('取り込むGIS地物を選択してください');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const updated = await saveTodoGeometryDirect(
+          project,
+          pickedFeat.geometry,
+          'gis_feature'
+        );
+        onProjectUpdated(updated);
+        onClose();
+      } catch (err) {
+        setSaveError(
+          err instanceof Error ? err.message : 'ジオメトリの保存に失敗しました'
+        );
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (!hasValidCoords) {
       setSaveError('住所を検索して有効な緯度・経度を取得してください');
       return;
@@ -252,70 +547,67 @@ export function TodoLocationDialog({
 
     setSubmitting(true);
     try {
-      let updated: ProjectDetail;
-      if (layerMode === 'new') {
-        const trimmedName = newLayerName.trim();
-        if (!trimmedName) {
-          setSaveError('新しいレイヤー名を入力してください');
-          setSubmitting(false);
-          return;
-        }
-        updated = await createGisLayer(project.id, {
-          name: trimmedName,
-          color: newLayerColor,
-          opacity: 0.85,
-          visible: true,
-          showLabels: true,
-          labelProperty: 'name',
-          todoSyncEnabled: true,
-          todoMatchProperty: 'name',
-          features: [feature],
-        });
-      } else {
-        if (!selectedLayerId) {
-          setSaveError('追加先のGISレイヤーを選択してください');
-          setSubmitting(false);
-          return;
-        }
-        updated = await upsertGisLayerFeature(
-          project.id,
-          selectedLayerId,
-          feature
-        );
-      }
-      if (applySuggestedSubArea && suggestedSubAreaPath) {
-        const targetRecord = updated.records[target.areaCode];
-        if (targetRecord) {
-          updated = await saveAreaRecord(updated.id, target.areaCode, {
-            updatedAt: targetRecord.updatedAt || getLocalDateTimeInputValue(),
-            memo: targetRecord.memo ?? '',
-            color: targetRecord.color ?? null,
-            isTarget: targetRecord.isTarget ?? false,
-            targetDate: targetRecord.targetDate ?? null,
-            manualCompleted: targetRecord.manualCompleted ?? false,
-            updatedBy: targetRecord.updatedBy ?? null,
-            todos: targetRecord.todos.map((t) => ({
-              id: t.id,
-              title: t.title,
-              completed: t.completed,
-              memo: t.memo,
-              subAreaPath:
-                t.id === target.todoId
-                  ? suggestedSubAreaPath
-                  : t.subAreaPath ?? '',
-              targetDate: t.targetDate ?? null,
-              completedBy: t.completed ? t.completedBy ?? null : null,
-              kanbanColumnId: t.kanbanColumnId,
-              kanbanOrder: t.kanbanOrder,
-            })),
+      let updated: ProjectDetail = project;
+      if (alsoSaveToGisLayer) {
+        if (layerMode === 'new') {
+          const trimmedName = newLayerName.trim();
+          if (!trimmedName) {
+            setSaveError('新しいレイヤー名を入力してください');
+            setSubmitting(false);
+            return;
+          }
+          updated = await createGisLayer(project.id, {
+            name: trimmedName,
+            color: newLayerColor,
+            opacity: 0.85,
+            visible: true,
+            showLabels: true,
+            labelProperty: 'name',
+            todoSyncEnabled: true,
+            todoMatchProperty: 'name',
+            features: [feature],
           });
+        } else {
+          if (!selectedLayerId) {
+            setSaveError('追加先のGISレイヤーを選択してください');
+            setSubmitting(false);
+            return;
+          }
+          updated = await upsertGisLayerFeature(
+            project.id,
+            selectedLayerId,
+            feature
+          );
         }
       }
+
+      updated = await saveTodoGeometryDirect(
+        updated,
+        { type: 'Point', coordinates: [parsedLng, parsedLat] },
+        'point',
+        applySuggestedSubArea && suggestedSubAreaPath ? suggestedSubAreaPath : undefined
+      );
+
       onProjectUpdated(updated);
       onClose();
     } catch (err) {
       setSaveError(
-        err instanceof Error ? err.message : 'GISレイヤーへの保存に失敗しました'
+        err instanceof Error ? err.message : '位置情報の保存に失敗しました'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClearDirectGeometry = async () => {
+    setSubmitting(true);
+    setSaveError(null);
+    try {
+      const updated = await saveTodoGeometryDirect(project, null, null);
+      onProjectUpdated(updated);
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : 'ジオメトリの解除に失敗しました'
       );
     } finally {
       setSubmitting(false);
@@ -389,12 +681,59 @@ export function TodoLocationDialog({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-6">
+          {currentTodo?.geometry && (
+            <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs text-indigo-900">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 shrink-0 text-indigo-600" />
+                  <span>
+                    ToDoジオメトリ設定済み（<strong>{currentTodo.geometry.type}</strong>
+                    {currentTodo.geometrySource ? ` / ${currentTodo.geometrySource}` : ''}）
+                    {containedOverlayFeatures.length > 0 && (
+                      <span className="ml-1.5 rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">
+                        内包地物 {containedOverlayFeatures.length}件
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {currentTodo.geometry.type !== 'Point' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowGeometryPreview((prev) => !prev)}
+                      className="rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100/60"
+                    >
+                      {showGeometryPreview ? '地図を隠す' : '地図で確認'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleClearDirectGeometry()}
+                    disabled={submitting}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    解除
+                  </button>
+                </div>
+              </div>
+              {currentTodo.geometry.type !== 'Point' && showGeometryPreview && (
+                <OsmCoordinatePickerMap
+                  overlayGeometry={currentTodo.geometry}
+                  overlayFeatures={containedOverlayFeatures}
+                  readOnly
+                  heightClassName="h-56"
+                />
+              )}
+            </div>
+          )}
+
           {existingMatch && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-800">
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                 <span>
-                  レイヤー「<strong>{existingMatch.layer.name}</strong>」に登録済み
+                  GISレイヤー「<strong>{existingMatch.layer.name}</strong>」にピン登録済み
                 </span>
               </div>
               <button
@@ -409,6 +748,180 @@ export function TodoLocationDialog({
             </div>
           )}
 
+          <div className="flex gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1">
+            <button
+              type="button"
+              onClick={() => setLocationTab('point')}
+              className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                locationTab === 'point'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white'
+              }`}
+            >
+              住所・地図からPoint
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocationTab('area')}
+              className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                locationTab === 'area'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white'
+              }`}
+            >
+              エリアから設定
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocationTab('gis_feature')}
+              disabled={selectablePickLayers.length === 0}
+              className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-40 ${
+                locationTab === 'gis_feature'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white'
+              }`}
+            >
+              GIS地物から設定
+            </button>
+          </div>
+
+          {locationTab === 'area' ? (
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-xs font-bold text-slate-700">
+                都道府県・市区町村（または国）のポリゴンをToDoに関連づける
+              </div>
+              {project.mapType === 'japan' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                        都道府県
+                      </label>
+                      <select
+                        value={selectedAreaCode}
+                        onChange={(e) => {
+                          setSelectedAreaCode(e.target.value);
+                          setSelectedMuniCode('');
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                      >
+                        {PREFECTURES.map((pref) => (
+                          <option key={pref.code} value={pref.code}>
+                            {pref.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                        市区町村
+                      </label>
+                      <select
+                        value={selectedMuniCode}
+                        onChange={(e) => setSelectedMuniCode(e.target.value)}
+                        disabled={areaMuniLoading}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 disabled:opacity-50"
+                      >
+                        <option value="">
+                          {areaMuniLoading ? '読み込み中...' : '都道府県全体'}
+                        </option>
+                        {areaMunicipalityOptions.map((m) => (
+                          <option key={m.code} value={m.code}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {selectedAreaMunicipality && (
+                    <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900">
+                      <input
+                        type="checkbox"
+                        checked={applyMuniSubArea}
+                        onChange={(e) => setApplyMuniSubArea(e.target.checked)}
+                        className="h-3.5 w-3.5 shrink-0 rounded border-indigo-300 accent-indigo-600"
+                      />
+                      <span>
+                        サブエリアに「<strong>{selectedAreaMunicipality.name}</strong>」を反映する
+                      </span>
+                    </label>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                    国・地域
+                  </label>
+                  <select
+                    value={selectedAreaCode}
+                    onChange={(e) => setSelectedAreaCode(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                  >
+                    {WORLD_COUNTRIES.map((country) => (
+                      <option key={country.code} value={country.code}>
+                        {country.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {areaPreviewGeometry && (
+                <OsmCoordinatePickerMap
+                  overlayGeometry={areaPreviewGeometry}
+                  readOnly
+                  heightClassName="h-56"
+                />
+              )}
+            </div>
+          ) : locationTab === 'gis_feature' ? (
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="text-xs font-bold text-slate-700">
+                既存GISレイヤーの地物（Polygon / Point など）をToDoへ取り込む
+              </div>
+              <div className="space-y-2">
+                <select
+                  value={activePickLayer?.id ?? ''}
+                  onChange={(e) => {
+                    setPickLayerId(e.target.value);
+                    setPickFeatureId('');
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
+                >
+                  {selectablePickLayers.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}（{l.features.length}件）
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={resolvedPickFeatureId}
+                  onChange={(e) => setPickFeatureId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
+                >
+                  {activePickLayer?.features.map((f) => {
+                    const label =
+                      getFeatureLabel(f, activePickLayer.labelProperty) ||
+                      getFeatureLabel(f, activePickLayer.todoMatchProperty) ||
+                      String(f.properties?.name ?? '').trim() ||
+                      f.id;
+                    return (
+                      <option key={f.id} value={f.id}>
+                        {label} ({f.geometry.type})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              {selectedPickFeature && (
+                <OsmCoordinatePickerMap
+                  overlayGeometry={selectedPickFeature.geometry}
+                  readOnly
+                  heightClassName="h-56"
+                />
+              )}
+            </div>
+          ) : (
+            <>
           {/* 住所検索フォーム */}
           <form onSubmit={handleGeocode} className="space-y-2">
             <div className="flex items-center justify-between">
@@ -556,6 +1069,8 @@ export function TodoLocationDialog({
                 <OsmCoordinatePickerMap
                   lat={parsedLat}
                   lng={parsedLng}
+                  overlayGeometry={currentTodo?.geometry}
+                  overlayFeatures={containedOverlayFeatures}
                   onChange={(nextLat, nextLng) => {
                     setManualLat(nextLat.toFixed(6));
                     setManualLng(nextLng.toFixed(6));
@@ -567,10 +1082,19 @@ export function TodoLocationDialog({
 
           {/* 追加先GISレイヤー */}
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+              <input
+                type="checkbox"
+                checked={alsoSaveToGisLayer}
+                onChange={(e) => setAlsoSaveToGisLayer(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 accent-slate-900"
+              />
               <Layers className="h-3.5 w-3.5 text-slate-500" />
-              追加先のGISレイヤー
-            </div>
+              GISレイヤーにもピンとして保存する
+            </label>
+
+            {alsoSaveToGisLayer && (
+              <>
 
             <div className="flex gap-2">
               {project.gisLayers.length > 0 && (
@@ -644,7 +1168,11 @@ export function TodoLocationDialog({
                 </p>
               </div>
             )}
+              </>
+            )}
           </div>
+            </>
+          )}
 
           {saveError && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700">
@@ -665,16 +1193,23 @@ export function TodoLocationDialog({
           <button
             type="button"
             onClick={handleSave}
-            disabled={submitting || !hasValidCoords}
+            disabled={
+              submitting ||
+              (locationTab === 'point'
+                ? !hasValidCoords
+                : locationTab === 'area'
+                ? !areaPreviewGeometry
+                : !resolvedPickFeatureId)
+            }
             className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
           >
             {submitting
               ? '保存中...'
-              : existingMatch &&
-                layerMode === 'existing' &&
-                existingMatch.layer.id === selectedLayerId
-              ? '位置情報を更新'
-              : 'GISレイヤーに追加'}
+              : locationTab === 'area'
+              ? 'このエリアを設定'
+              : locationTab === 'gis_feature'
+              ? 'この地物を設定'
+              : '位置情報を保存'}
           </button>
         </div>
       </div>

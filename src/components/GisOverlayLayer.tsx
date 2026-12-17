@@ -1,5 +1,7 @@
 import { useMemo } from 'react';
 import {
+  buildPolygonTodoIndex,
+  buildTodoFeatureCheckSet,
   buildTodoIndexByTitle,
   computeZoomCappedFontSize,
   computeZoomCappedStrokeWidth,
@@ -15,6 +17,7 @@ import type {
   GisFeature,
   GisLayer,
   KanbanColumn,
+  TodoFeatureCheck,
 } from '../shared/types.ts';
 
 export interface GisFeatureSelection {
@@ -28,6 +31,7 @@ interface GisOverlayLayerProps {
   layers: GisLayer[];
   records?: Record<string, AreaRecord>;
   kanbanColumns?: readonly KanbanColumn[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
   selectedKanbanColumnIds?: ReadonlySet<string>;
   restrictAreaCode?: string;
   projector: PointProjector;
@@ -43,6 +47,7 @@ export function GisOverlayLayer({
   layers,
   records,
   kanbanColumns,
+  todoFeatureChecks,
   selectedKanbanColumnIds,
   restrictAreaCode,
   projector,
@@ -61,6 +66,16 @@ export function GisOverlayLayer({
   const todoIndex = useMemo(
     () => buildTodoIndexByTitle(records ?? {}),
     [records]
+  );
+
+  const polygonTodos = useMemo(
+    () => buildPolygonTodoIndex(records ?? {}),
+    [records]
+  );
+
+  const completedCheckKeys = useMemo(
+    () => buildTodoFeatureCheckSet(todoFeatureChecks),
+    [todoFeatureChecks]
   );
 
   const projectedLayers = useMemo(() => {
@@ -87,7 +102,11 @@ export function GisOverlayLayer({
             const key = `${layer.id}:${feature.id}`;
             const isSelected = selectedFeatureKey === key;
             const todoMatch = layer.todoSyncEnabled
-              ? resolveGisFeatureTodoMatch(feature, layer, todoIndex, restrictAreaCode)
+              ? resolveGisFeatureTodoMatch(feature, layer, todoIndex, restrictAreaCode, {
+                  layerId: layer.id,
+                  polygonTodos,
+                  completedCheckKeys,
+                })
               : null;
             if (
               !shouldShowGisFeatureForKanbanFilter(

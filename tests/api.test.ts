@@ -40,8 +40,14 @@ import {
   isValidDateString,
 } from '../src/shared/datetime.ts';
 import {
+  buildCountryGeoJsonGeometry,
   buildMercatorProjectionForBBox,
+  buildMunicipalityGeoJsonGeometry,
+  buildPolygonTodoIndex,
+  buildPrefectureGeoJsonGeometry,
+  buildTodoFeatureCheckSet,
   buildTodoIndexByTitle,
+  computeGeometryBBox,
   computeMercatorToMercatorTransform,
   computeVisibleLabelPointForSvgPaths,
   computeZoomCappedFontSize,
@@ -51,8 +57,10 @@ import {
   doesTransformedSvgPathsIntersectBounds,
   filterOutTownBlockLayers,
   findTownBlockLayersForMunicipality,
+  getContainedSyncFeaturesForTodo,
   getTownBlockLayerScope,
   GIS_UNREGISTERED_COLOR,
+  isGeometryContainedInPolygon,
   isTownBlockGisLayer,
   parseGeoJsonToFeatures,
   parseSvgViewBox,
@@ -171,7 +179,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(afterPartial.uncheckedCount).toBe(46);
     expect(afterPartial.isTargetAchieved).toBe(false);
     expect(afterPartial.records['14'].isCompleted).toBe(false);
-    expect(afterPartial.records['14'].todos).toEqual([
+    expect(afterPartial.records['14'].todos).toHaveLength(2);
+    expect(afterPartial.records['14'].todos).toMatchObject([
       {
         id: 't1',
         title: '横浜市鶴見区',
@@ -600,7 +609,8 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       updatedBy: null,
       todos: [],
     });
-    expect(created.records['14']).toEqual({
+    expect(created.records['14'].todos).toHaveLength(2);
+    expect(created.records['14']).toMatchObject({
       areaCode: '14',
       areaName: '神奈川県',
       isCompleted: false,
@@ -697,7 +707,7 @@ describe('Map Todo API & per-project SQLite persistence', () => {
     expect(afterPatch.records['14'].updatedAt).toBe('2026-12-07T09:30');
     expect(afterPatch.records['14'].memo).toBe('横浜のみ完了');
     expect(afterPatch.records['14'].todos).toHaveLength(3);
-    expect(afterPatch.records['14'].todos[0]).toEqual({
+    expect(afterPatch.records['14'].todos[0]).toMatchObject({
       id: 'todo-yokohama',
       title: '横浜市',
       completed: true,
@@ -3746,5 +3756,758 @@ describe('Map Todo API & per-project SQLite persistence', () => {
       title: '渋谷カフェ',
       subAreaPath: '渋谷区/神南',
     });
+  });
+
+  it('reverse-projects prefecture, Okinawa, country, and municipality SVG paths into valid GeoJSON polygons', () => {
+    const tokyoGeom = buildPrefectureGeoJsonGeometry('13');
+    expect(tokyoGeom).not.toBeNull();
+    expect(tokyoGeom?.type === 'Polygon' || tokyoGeom?.type === 'MultiPolygon').toBe(true);
+    const tokyoBBox = tokyoGeom ? computeGeometryBBox(tokyoGeom) : null;
+    expect(tokyoBBox).not.toBeNull();
+    // 東京駅 [139.7671, 35.6812]
+    expect(tokyoBBox![0]).toBeLessThanOrEqual(139.7671);
+    expect(tokyoBBox![2]).toBeGreaterThanOrEqual(139.7671);
+    expect(tokyoBBox![1]).toBeLessThanOrEqual(35.6812);
+    expect(tokyoBBox![3]).toBeGreaterThanOrEqual(35.6812);
+    expect(
+      isGeometryContainedInPolygon(
+        { type: 'Point', coordinates: [139.7671, 35.6812] },
+        tokyoGeom!
+      )
+    ).toBe(true);
+
+    // 沖縄 (inset projection)
+    const okinawaGeom = buildPrefectureGeoJsonGeometry('47');
+    expect(okinawaGeom).not.toBeNull();
+    const okinawaBBox = okinawaGeom ? computeGeometryBBox(okinawaGeom) : null;
+    expect(okinawaBBox).not.toBeNull();
+    // 那覇市付近 [127.6792, 26.2124]
+    expect(okinawaBBox![0]).toBeLessThanOrEqual(127.6792);
+    expect(okinawaBBox![2]).toBeGreaterThanOrEqual(127.6792);
+    expect(okinawaBBox![1]).toBeLessThanOrEqual(26.2124);
+    expect(okinawaBBox![3]).toBeGreaterThanOrEqual(26.2124);
+
+    // 世界地図 (Natural Earth I inverse)
+    const japanGeom = buildCountryGeoJsonGeometry('JPN');
+    expect(japanGeom).not.toBeNull();
+    const japanBBox = japanGeom ? computeGeometryBBox(japanGeom) : null;
+    expect(japanBBox).not.toBeNull();
+    expect(japanBBox![0]).toBeLessThanOrEqual(139.7671);
+    expect(japanBBox![2]).toBeGreaterThanOrEqual(139.7671);
+    expect(japanBBox![1]).toBeLessThanOrEqual(35.6812);
+    expect(japanBBox![3]).toBeGreaterThanOrEqual(35.6812);
+
+    // 市区町村 (東京都渋谷区)
+    const tokyoMuniJson = JSON.parse(
+      fs.readFileSync(
+        path.resolve(process.cwd(), 'src/data/municipalities/13.json'),
+        'utf8'
+      )
+    ) as {
+      projection: {
+        minX: number;
+        minY: number;
+        scale: number;
+        offsetX: number;
+        offsetY: number;
+      };
+      municipalities: Array<{ name: string; paths: string[] }>;
+    };
+    const shibuya = tokyoMuniJson.municipalities.find((m) => m.name === '渋谷区');
+    expect(shibuya).toBeDefined();
+    const shibuyaGeom = buildMunicipalityGeoJsonGeometry(
+      shibuya!.paths,
+      tokyoMuniJson.projection
+    );
+    expect(shibuyaGeom).not.toBeNull();
+    const shibuyaBBox = shibuyaGeom ? computeGeometryBBox(shibuyaGeom) : null;
+    expect(shibuyaBBox).not.toBeNull();
+    // 渋谷駅 [139.7016, 35.6580]
+    expect(shibuyaBBox![0]).toBeLessThanOrEqual(139.7016);
+    expect(shibuyaBBox![2]).toBeGreaterThanOrEqual(139.7016);
+    expect(shibuyaBBox![1]).toBeLessThanOrEqual(35.658);
+    expect(shibuyaBBox![3]).toBeGreaterThanOrEqual(35.658);
+    expect(
+      isGeometryContainedInPolygon(
+        { type: 'Point', coordinates: [139.7016, 35.658] },
+        shibuyaGeom!
+      )
+    ).toBe(true);
+  });
+
+  it('resolves spatial containment with smallest-area priority, polygon holes, layer filters, and feature check status', () => {
+    const largeGeom = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [139.6, 35.6],
+          [139.9, 35.6],
+          [139.9, 35.8],
+          [139.6, 35.8],
+          [139.6, 35.6],
+        ],
+      ],
+    };
+    const smallGeom = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [139.68, 35.64],
+          [139.73, 35.64],
+          [139.73, 35.68],
+          [139.68, 35.68],
+          [139.68, 35.64],
+        ],
+      ],
+    };
+    const largeTodo = {
+      id: 'todo-pref',
+      title: '東京都広域タスク',
+      completed: false,
+      memo: '',
+      kanbanColumnId: 'todo',
+      kanbanOrder: 0,
+      geometry: largeGeom,
+      geometrySource: 'prefecture' as const,
+      geometryBBox: computeGeometryBBox(largeGeom),
+    };
+    const smallDoneTodo = {
+      id: 'todo-muni',
+      title: '渋谷区スポット',
+      completed: true,
+      memo: '',
+      kanbanColumnId: 'done',
+      kanbanOrder: 0,
+      geometry: smallGeom,
+      geometrySource: 'municipality' as const,
+      geometryBBox: computeGeometryBBox(smallGeom),
+    };
+
+    const records: ProjectDetail['records'] = {
+      '13': {
+        areaCode: '13',
+        areaName: '東京都',
+        isCompleted: false,
+        manualCompleted: false,
+        isTarget: true,
+        targetDate: null,
+        color: null,
+        updatedAt: '2026-12-17 00:00',
+        memo: '',
+        todos: [largeTodo, smallDoneTodo],
+      },
+    };
+
+    const todoIndex = buildTodoIndexByTitle(records);
+    const polygonTodos = buildPolygonTodoIndex(records);
+    expect(polygonTodos.map((e) => e.todo.id)).toEqual(['todo-muni', 'todo-pref']);
+
+    const innerFeature: GisFeature = {
+      id: 'pt-inner',
+      geometry: { type: 'Point', coordinates: [139.7, 35.66] },
+      properties: { name: '渋谷カフェ' },
+    };
+    const syncLayer = {
+      id: 'layer-sync',
+      name: 'カフェ',
+      color: '#3b82f6',
+      completedColor: '#22c55e',
+      opacity: 0.8,
+      visible: true,
+      showLabels: false,
+      labelProperty: 'name',
+      todoSyncEnabled: true,
+      todoMatchProperty: 'name',
+      storageType: 'sqlite' as const,
+      featureCount: 1,
+      bbox: null,
+      createdAt: '2026-12-17T00:00:00.000Z',
+      features: [innerFeature],
+    };
+    const noSyncLayer = {
+      ...syncLayer,
+      id: 'layer-nosync',
+      todoSyncEnabled: false,
+    };
+    const hiddenLayer = {
+      ...syncLayer,
+      id: 'layer-hidden',
+      visible: false,
+    };
+    const townBlockLayer = {
+      ...syncLayer,
+      id: '__town_block__13113',
+      name: '街区:13113',
+      features: [
+        {
+          id: 'town-1',
+          geometry: smallGeom,
+          properties: {
+            name: '神南1丁目',
+            prefName: '東京都',
+            muniName: '渋谷区',
+            loaTownBlock: true,
+          },
+        },
+      ],
+    };
+
+    // 最小面積の渋谷区ToDo（完了）が primary となり、allMatchedTodos は大小両方を含む
+    const match = resolveGisFeatureTodoMatch(
+      innerFeature,
+      syncLayer,
+      todoIndex,
+      undefined,
+      {
+        layerId: syncLayer.id,
+        polygonTodos,
+      }
+    );
+    expect(match.matchedVia).toBe('polygon');
+    expect(match.matchedTodos.map((m) => m.todo.id)).toEqual(['todo-muni']);
+    expect(match.allMatchedTodos?.map((m) => m.todo.id)).toEqual([
+      'todo-muni',
+      'todo-pref',
+    ]);
+    expect(match.status).toBe('completed');
+    const style = resolveGisFeatureVisualStyle(syncLayer, match.status, {
+      matchedTodos: match.matchedTodos,
+      kanbanColumns: [
+        { id: 'todo', name: 'ToDo', color: '#3b82f6', isDone: false, sortOrder: 0 },
+        { id: 'done', name: 'Done', color: '#10b981', isDone: true, sortOrder: 1 },
+      ],
+    });
+    expect(style.color).toBe('#10b981');
+
+    // 個別チェック完了が resolveGisFeatureTodoMatch の completed 判定に反映されること
+    const outerFeature: GisFeature = {
+      id: 'pt-outer',
+      geometry: { type: 'Point', coordinates: [139.8, 35.7] },
+      properties: { name: '都内ポイント' },
+    };
+    const beforeCheck = resolveGisFeatureTodoMatch(
+      outerFeature,
+      syncLayer,
+      todoIndex,
+      undefined,
+      {
+        layerId: syncLayer.id,
+        polygonTodos,
+        completedCheckKeys: new Set(),
+      }
+    );
+    expect(beforeCheck.status).toBe('incomplete');
+    const afterCheck = resolveGisFeatureTodoMatch(
+      outerFeature,
+      syncLayer,
+      todoIndex,
+      undefined,
+      {
+        layerId: syncLayer.id,
+        polygonTodos,
+        completedCheckKeys: buildTodoFeatureCheckSet([
+          {
+            todoId: 'todo-pref',
+            layerId: 'layer-sync',
+            featureId: 'pt-outer',
+            completed: true,
+            completedAt: '2026-12-17T00:00:00.000Z',
+          },
+        ]),
+      }
+    );
+    expect(afterCheck.status).toBe('completed');
+
+    // 穴 (interior ring) 内側の点は非包含
+    const donutPolygon = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [0, 0],
+          [10, 0],
+          [10, 10],
+          [0, 10],
+          [0, 0],
+        ],
+        [
+          [3, 3],
+          [7, 3],
+          [7, 7],
+          [3, 7],
+          [3, 3],
+        ],
+      ],
+    };
+    expect(
+      isGeometryContainedInPolygon(
+        { type: 'Point', coordinates: [5, 5] },
+        donutPolygon
+      )
+    ).toBe(false);
+    expect(
+      isGeometryContainedInPolygon(
+        { type: 'Point', coordinates: [1, 1] },
+        donutPolygon
+      )
+    ).toBe(true);
+
+    // getContainedSyncFeaturesForTodo は visible && todoSyncEnabled && 非街区のみ返す
+    const contained = getContainedSyncFeaturesForTodo(
+      largeTodo,
+      [syncLayer, noSyncLayer, hiddenLayer, townBlockLayer]
+    );
+    expect(contained).toHaveLength(1);
+    expect(contained[0].layer.id).toBe('layer-sync');
+    expect(contained[0].feature.id).toBe('pt-inner');
+  });
+
+  it('persists explicit Todo geometries without auto-assigning on plain creation, syncs feature checks bidirectionally, preserves checks across area edits, and clones geometry without checks', async () => {
+    const customPoly = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [139.69, 35.65],
+          [139.72, 35.65],
+          [139.72, 35.68],
+          [139.69, 35.68],
+          [139.69, 35.65],
+        ],
+      ],
+    };
+
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'ジオメトリ同期テスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            todos: [
+              { id: 't-muni', title: '渋谷の調査', subAreaPath: '渋谷区/神南' },
+              { id: 't-pref', title: '都内全般' },
+              { id: 't-cleared', title: '領域なし', geometry: null },
+              {
+                id: 't-custom',
+                title: 'カスタム矩形',
+                geometry: customPoly,
+                geometrySource: 'custom',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project: created } = (await createRes.json()) as {
+      project: ProjectDetail;
+    };
+    const todos = created.records['13'].todos;
+    const muniTodo = todos.find((t) => t.id === 't-muni');
+    const prefTodo = todos.find((t) => t.id === 't-pref');
+    const clearedTodo = todos.find((t) => t.id === 't-cleared');
+    const customTodo = todos.find((t) => t.id === 't-custom');
+
+    expect(muniTodo?.geometry).toBeUndefined();
+    expect(muniTodo?.geometrySource).toBeUndefined();
+    expect(prefTodo?.geometry).toBeUndefined();
+    expect(prefTodo?.geometrySource).toBeUndefined();
+    expect(clearedTodo?.geometry).toBeUndefined();
+    expect(clearedTodo?.geometrySource).toBeUndefined();
+    expect(customTodo?.geometrySource).toBe('custom');
+    expect(customTodo?.geometry?.type).toBe('Polygon');
+
+    // Add GIS sync layer with 2 points inside customPoly and 1 point outside
+    const layerRes = await app.request(`/api/projects/${created.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '点検ポイント',
+        todoSyncEnabled: true,
+        visible: true,
+        labelProperty: 'name',
+        features: [
+          {
+            id: 'p1',
+            geometry: { type: 'Point', coordinates: [139.7, 35.66] },
+            properties: { name: '地点A' },
+          },
+          {
+            id: 'p2',
+            geometry: { type: 'Point', coordinates: [139.71, 35.67] },
+            properties: { name: '地点B' },
+          },
+          {
+            id: 'p3',
+            geometry: { type: 'Point', coordinates: [139.85, 35.75] },
+            properties: { name: '矩形外C' },
+          },
+        ],
+      }),
+    });
+    expect(layerRes.status).toBe(201);
+    const afterLayer = ((await layerRes.json()) as { project: ProjectDetail }).project;
+    const layerId = afterLayer.gisLayers[0].id;
+
+    // 1) Check p1 -> parent t-custom stays incomplete
+    const check1Res = await app.request(
+      `/api/projects/${created.id}/todos/t-custom/feature-checks`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layerId, featureId: 'p1', completed: true }),
+      }
+    );
+    expect(check1Res.status).toBe(200);
+    const afterCheck1 = ((await check1Res.json()) as { project: ProjectDetail }).project;
+    expect(
+      afterCheck1.todoFeatureChecks?.some(
+        (c) => c.todoId === 't-custom' && c.featureId === 'p1' && c.completed
+      )
+    ).toBe(true);
+    expect(
+      afterCheck1.records['13'].todos.find((t) => t.id === 't-custom')?.completed
+    ).toBe(false);
+
+    // 2) Check p2 -> all contained features checked -> parent auto-moves to done
+    const check2Res = await app.request(
+      `/api/projects/${created.id}/todos/t-custom/feature-checks`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layerId, featureId: 'p2', completed: true }),
+      }
+    );
+    expect(check2Res.status).toBe(200);
+    const afterCheck2 = ((await check2Res.json()) as { project: ProjectDetail }).project;
+    const doneCustom = afterCheck2.records['13'].todos.find((t) => t.id === 't-custom');
+    expect(doneCustom?.completed).toBe(true);
+    expect(doneCustom?.kanbanColumnId).toBe('done');
+    expect(doneCustom?.completedAt).toBeTruthy();
+
+    // 3) Uncheck p1 -> parent reverts to incomplete column ('in_progress' since p2 still checked)
+    const uncheck1Res = await app.request(
+      `/api/projects/${created.id}/todos/t-custom/feature-checks`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layerId, featureId: 'p1', completed: false }),
+      }
+    );
+    expect(uncheck1Res.status).toBe(200);
+    const afterUncheck1 = ((await uncheck1Res.json()) as { project: ProjectDetail })
+      .project;
+    const revertedCustom = afterUncheck1.records['13'].todos.find(
+      (t) => t.id === 't-custom'
+    );
+    expect(revertedCustom?.completed).toBe(false);
+    expect(revertedCustom?.kanbanColumnId).toBe('in_progress');
+    expect(revertedCustom?.completedAt).toBeUndefined();
+
+    // 4) Area edit via PUT preserves geometry and existing p2 feature check (ON DELETE CASCADE regression)
+    const putAreaRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-17 09:30',
+        memo: '更新メモ',
+        todos: afterUncheck1.records['13'].todos.map((t) =>
+          t.id === 't-custom'
+            ? {
+                id: t.id,
+                title: 'カスタム矩形(編集後)',
+                completed: t.completed,
+                kanbanColumnId: t.kanbanColumnId,
+                memo: 'メモ追記',
+              }
+            : {
+                id: t.id,
+                title: t.title,
+                completed: t.completed,
+                kanbanColumnId: t.kanbanColumnId,
+              }
+        ),
+      }),
+    });
+    expect(putAreaRes.status).toBe(200);
+    const afterPutArea = ((await putAreaRes.json()) as { project: ProjectDetail })
+      .project;
+    const editedCustom = afterPutArea.records['13'].todos.find(
+      (t) => t.id === 't-custom'
+    );
+    expect(editedCustom?.title).toBe('カスタム矩形(編集後)');
+    expect(editedCustom?.geometrySource).toBe('custom');
+    expect(editedCustom?.geometry?.type).toBe('Polygon');
+    expect(
+      afterPutArea.todoFeatureChecks?.some(
+        (c) => c.todoId === 't-custom' && c.featureId === 'p2' && c.completed
+      )
+    ).toBe(true);
+
+    // 5) Move parent ToDo to 'done' via kanban/move -> marks contained p1 & p2 (not p3)
+    const moveDoneRes = await app.request(
+      `/api/projects/${created.id}/kanban/move`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          todoId: 't-custom',
+          targetColumnId: 'done',
+          targetIndex: 0,
+        }),
+      }
+    );
+    expect(moveDoneRes.status).toBe(200);
+    const afterMoveDone = ((await moveDoneRes.json()) as { project: ProjectDetail })
+      .project;
+    const customChecks = (afterMoveDone.todoFeatureChecks ?? []).filter(
+      (c) => c.todoId === 't-custom' && c.completed
+    );
+    expect(customChecks.map((c) => c.featureId).sort()).toEqual(['p1', 'p2']);
+
+    // 6) Template clone preserves geometry & geometrySource, resets todoFeatureChecks
+    const cloneRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'ジオメトリ複製テスト',
+        sourceProjectId: created.id,
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+    const cloned = ((await cloneRes.json()) as { project: ProjectDetail }).project;
+    const clonedCustom = cloned.records['13'].todos.find(
+      (t) => t.title === 'カスタム矩形(編集後)'
+    );
+    expect(clonedCustom?.geometrySource).toBe('custom');
+    expect(clonedCustom?.geometry?.type).toBe('Polygon');
+    expect(clonedCustom?.completed).toBe(false);
+    expect(cloned.todoFeatureChecks ?? []).toEqual([]);
+  });
+
+  it('supports custom subTodos CRUD, bidirectional completion sync with GIS features, cascade protection, and template cloning', async () => {
+    const customPoly = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [139.69, 35.65],
+          [139.72, 35.65],
+          [139.72, 35.68],
+          [139.69, 35.68],
+          [139.69, 35.65],
+        ],
+      ],
+    };
+
+    const createRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '子ToDoテスト',
+        mapType: 'japan',
+        areaSettings: {
+          '13': {
+            todos: [
+              {
+                id: 't-sub-only',
+                title: '書類準備',
+                subTodos: [{ title: '申請書作成' }, { title: '確認印取得' }],
+              },
+              {
+                id: 't-mixed',
+                title: '現地＋事務',
+                geometry: customPoly,
+                geometrySource: 'custom',
+                subTodos: [{ title: '報告書提出' }],
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project: created } = (await createRes.json()) as {
+      project: ProjectDetail;
+    };
+    const subOnly = created.records['13'].todos.find(
+      (t) => t.id === 't-sub-only'
+    )!;
+    expect(subOnly.subTodos?.map((s) => s.title)).toEqual([
+      '申請書作成',
+      '確認印取得',
+    ]);
+    expect(subOnly.subTodos?.every((s) => !s.completed)).toBe(true);
+
+    // Add a 3rd subTodo via POST endpoint
+    const addRes = await app.request(
+      `/api/projects/${created.id}/todos/t-sub-only/subtodos`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '郵送手配' }),
+      }
+    );
+    expect(addRes.status).toBe(201);
+    const afterAdd = ((await addRes.json()) as { project: ProjectDetail }).project;
+    const subList = afterAdd.records['13'].todos.find(
+      (t) => t.id === 't-sub-only'
+    )!.subTodos!;
+    expect(subList).toHaveLength(3);
+
+    // Complete all 3 subTodos -> parent moves to 'done'
+    for (const s of subList) {
+      const patchRes = await app.request(
+        `/api/projects/${created.id}/todos/t-sub-only/subtodos/${s.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ completed: true }),
+        }
+      );
+      expect(patchRes.status).toBe(200);
+    }
+    const getAfterAllDone = await app.request(`/api/projects/${created.id}`);
+    const afterAllDone = (
+      (await getAfterAllDone.json()) as { project: ProjectDetail }
+    ).project;
+    const doneParent = afterAllDone.records['13'].todos.find(
+      (t) => t.id === 't-sub-only'
+    )!;
+    expect(doneParent.completed).toBe(true);
+    expect(doneParent.kanbanColumnId).toBe('done');
+
+    // Uncheck one subTodo -> parent reverts to 'in_progress'
+    const uncheckRes = await app.request(
+      `/api/projects/${created.id}/todos/t-sub-only/subtodos/${subList[0].id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ completed: false }),
+      }
+    );
+    expect(uncheckRes.status).toBe(200);
+    const afterUncheck = ((await uncheckRes.json()) as { project: ProjectDetail })
+      .project;
+    const revertedParent = afterUncheck.records['13'].todos.find(
+      (t) => t.id === 't-sub-only'
+    )!;
+    expect(revertedParent.completed).toBe(false);
+    expect(revertedParent.kanbanColumnId).toBe('in_progress');
+
+    // Delete the unchecked subTodo -> remaining 2 are checked -> parent becomes 'done' again
+    const delRes = await app.request(
+      `/api/projects/${created.id}/todos/t-sub-only/subtodos/${subList[0].id}`,
+      { method: 'DELETE' }
+    );
+    expect(delRes.status).toBe(200);
+    const afterDel = ((await delRes.json()) as { project: ProjectDetail }).project;
+    const reDoneParent = afterDel.records['13'].todos.find(
+      (t) => t.id === 't-sub-only'
+    )!;
+    expect(reDoneParent.completed).toBe(true);
+    expect(reDoneParent.subTodos).toHaveLength(2);
+
+    // Mixed GIS feature + subTodo: GIS check alone does not complete parent if subTodo is unchecked
+    const layerRes = await app.request(`/api/projects/${created.id}/gis-layers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '混在レイヤー',
+        todoSyncEnabled: true,
+        visible: true,
+        labelProperty: 'name',
+        features: [
+          {
+            id: 'mp1',
+            geometry: { type: 'Point', coordinates: [139.7, 35.66] },
+            properties: { name: '地点M1' },
+          },
+        ],
+      }),
+    });
+    expect(layerRes.status).toBe(201);
+    const layerId = ((await layerRes.json()) as { project: ProjectDetail }).project
+      .gisLayers[0].id;
+
+    const featCheckRes = await app.request(
+      `/api/projects/${created.id}/todos/t-mixed/feature-checks`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layerId, featureId: 'mp1', completed: true }),
+      }
+    );
+    expect(featCheckRes.status).toBe(200);
+    const afterFeatCheck = (
+      (await featCheckRes.json()) as { project: ProjectDetail }
+    ).project;
+    expect(
+      afterFeatCheck.records['13'].todos.find((t) => t.id === 't-mixed')?.completed
+    ).toBe(false);
+
+    // Area edit omitting subTodos preserves existing subTodos (ON DELETE CASCADE protection)
+    const putAreaRes = await app.request(`/api/projects/${created.id}/areas/13`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        updatedAt: '2026-12-17 11:20',
+        memo: 'メモ更新',
+        todos: afterFeatCheck.records['13'].todos.map((t) => ({
+          id: t.id,
+          title: t.id === 't-mixed' ? '現地＋事務(更新)' : t.title,
+          completed: t.completed,
+          kanbanColumnId: t.kanbanColumnId,
+        })),
+      }),
+    });
+    expect(putAreaRes.status).toBe(200);
+    const afterAreaEdit = ((await putAreaRes.json()) as { project: ProjectDetail })
+      .project;
+    const mixedAfterEdit = afterAreaEdit.records['13'].todos.find(
+      (t) => t.id === 't-mixed'
+    )!;
+    expect(mixedAfterEdit.subTodos?.map((s) => s.title)).toEqual(['報告書提出']);
+
+    // Moving t-mixed to 'done' marks its subTodos completed
+    const moveDoneRes = await app.request(
+      `/api/projects/${created.id}/kanban/move`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          todoId: 't-mixed',
+          targetColumnId: 'done',
+          targetIndex: 0,
+        }),
+      }
+    );
+    expect(moveDoneRes.status).toBe(200);
+    const afterMoveDone = ((await moveDoneRes.json()) as { project: ProjectDetail })
+      .project;
+    expect(
+      afterMoveDone.records['13'].todos
+        .find((t) => t.id === 't-mixed')
+        ?.subTodos?.every((s) => s.completed)
+    ).toBe(true);
+
+    // Template clone preserves subTodo titles/order and resets completed to false
+    const cloneRes = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '子ToDo複製テスト',
+        sourceProjectId: created.id,
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+    const cloned = ((await cloneRes.json()) as { project: ProjectDetail }).project;
+    const clonedSubOnly = cloned.records['13'].todos.find(
+      (t) => t.title === '書類準備'
+    );
+    expect(clonedSubOnly?.subTodos?.map((s) => s.title)).toEqual([
+      '確認印取得',
+      '郵送手配',
+    ]);
+    expect(clonedSubOnly?.subTodos?.every((s) => !s.completed)).toBe(true);
   });
 });

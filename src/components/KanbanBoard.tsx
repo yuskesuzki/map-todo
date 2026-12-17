@@ -43,14 +43,20 @@ import {
   normalizeSubAreaPath,
 } from '../shared/areas.ts';
 import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
+import { buildTodoFeatureCheckSet } from '../shared/gis.ts';
 import { resolveKanbanColumnId } from '../shared/kanban.ts';
 import type {
+  GisGeometry,
   ProjectDetail,
+  SubTodoInput,
+  TodoGeometrySource,
   TodoItem,
   UserSnapshot,
 } from '../shared/types.ts';
 import { KanbanReportDialog } from './KanbanReportDialog.tsx';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { TodoContainedFeaturesChecklist } from './TodoContainedFeaturesChecklist.tsx';
+import { TodoSubTodosChecklist } from './TodoSubTodosChecklist.tsx';
 import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
@@ -103,6 +109,20 @@ export function KanbanBoard({
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
+
+  const completedCheckKeys = useMemo(
+    () => buildTodoFeatureCheckSet(project.todoFeatureChecks),
+    [project.todoFeatureChecks]
+  );
+
+  const latestEditingTodo = useMemo(() => {
+    if (!editingItem) return null;
+    return (
+      project.records[editingItem.areaCode]?.todos.find(
+        (t) => t.id === editingItem.todo.id
+      ) ?? editingItem.todo
+    );
+  }, [editingItem, project.records]);
   const [reportOpen, setReportOpen] = useState(false);
   const [deleteConfirmState, setDeleteConfirmState] = useState<
     | { mode: 'selected'; todoIds: string[] }
@@ -693,6 +713,9 @@ export function KanbanBoard({
     subAreaPath: string;
     targetDate: string | null;
     kanbanColumnId: string;
+    geometry?: GisGeometry | null;
+    geometrySource?: TodoGeometrySource | null;
+    subTodos: SubTodoInput[];
   }) => {
     if (!editingItem) return;
     const existingRecord = project.records[editingItem.areaCode];
@@ -734,6 +757,13 @@ export function KanbanBoard({
             : null,
           kanbanColumnId: values.kanbanColumnId,
           kanbanOrder: t.kanbanOrder,
+          ...(values.geometry !== undefined
+            ? {
+                geometry: values.geometry,
+                geometrySource: values.geometrySource ?? null,
+              }
+            : {}),
+          subTodos: values.subTodos,
         };
       }),
     });
@@ -1388,6 +1418,25 @@ export function KanbanBoard({
                             </p>
                           )}
 
+                          <TodoContainedFeaturesChecklist
+                            projectId={project.id}
+                            todo={item.todo}
+                            gisLayers={project.gisLayers}
+                            completedCheckKeys={completedCheckKeys}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                          />
+
+                          <TodoSubTodosChecklist
+                            projectId={project.id}
+                            todo={item.todo}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                            allowQuickAdd
+                          />
+
                           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2">
                             <div className="flex items-center gap-1">
                               <button
@@ -1415,13 +1464,15 @@ export function KanbanBoard({
                               </button>
 
                               {onOpenTodoLocation && (() => {
-                                const hasLocation = Boolean(
-                                  findTodoGisFeature(
-                                    project.gisLayers,
-                                    item.todo.id,
-                                    item.todo.title
-                                  )
-                                );
+                                const hasLocation =
+                                  Boolean(item.todo.geometry) ||
+                                  Boolean(
+                                    findTodoGisFeature(
+                                      project.gisLayers,
+                                      item.todo.id,
+                                      item.todo.title
+                                    )
+                                  );
                                 return (
                                   <button
                                     type="button"
@@ -1434,7 +1485,10 @@ export function KanbanBoard({
                                       })
                                     }
                                     title={
-                                      hasLocation
+                                      item.todo.geometry?.type === 'Polygon' ||
+                                      item.todo.geometry?.type === 'MultiPolygon'
+                                        ? 'GISポリゴン・位置情報を編集'
+                                        : hasLocation
                                         ? 'GIS位置情報を編集（登録済み）'
                                         : 'GISレイヤーに位置情報を追加'
                                     }
@@ -1446,7 +1500,14 @@ export function KanbanBoard({
                                     }`}
                                   >
                                     <MapPin className="h-3 w-3" />
-                                    {hasLocation && <span>GIS</span>}
+                                    {hasLocation && (
+                                      <span>
+                                        {item.todo.geometry?.type === 'Polygon' ||
+                                        item.todo.geometry?.type === 'MultiPolygon'
+                                          ? '範囲'
+                                          : 'GIS'}
+                                      </span>
+                                    )}
                                   </button>
                                 );
                               })()}
@@ -1492,7 +1553,12 @@ export function KanbanBoard({
 
       <TodoEditDialog
         open={Boolean(editingItem)}
-        todo={editingItem?.todo ?? null}
+        todo={latestEditingTodo}
+        projectId={project.id}
+        gisLayers={project.gisLayers}
+        todoFeatureChecks={project.todoFeatureChecks}
+        activeUserSnapshot={activeUserSnapshot}
+        onProjectUpdated={onProjectUpdated}
         areaName={editingItem?.areaName}
         areaShortName={
           editingItem

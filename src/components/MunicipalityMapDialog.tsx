@@ -38,6 +38,8 @@ import { getLocalDateTimeInputValue } from '../shared/datetime.ts';
 import {
   bboxesIntersect,
   buildMercatorProjectionForBBox,
+  buildMunicipalityGeoJsonGeometry,
+  buildTodoFeatureCheckSet,
   computeFeaturesBBox,
   computeGeometryBBox,
   computeMercatorToMercatorTransform,
@@ -67,6 +69,7 @@ import type {
   KanbanColumn,
   MasterUser,
   ProjectDetail,
+  TodoFeatureCheck,
   TodoItem,
   UpsertAreaRecordInput,
   UserSnapshot,
@@ -75,6 +78,9 @@ import {
   GisOverlayLayer,
   type GisFeatureSelection,
 } from './GisOverlayLayer.tsx';
+import { TodoContainedFeaturesChecklist } from './TodoContainedFeaturesChecklist.tsx';
+import { TodoGeometryOverlayLayer } from './TodoGeometryOverlayLayer.tsx';
+import { TodoSubTodosChecklist } from './TodoSubTodosChecklist.tsx';
 import { UserBadge } from './UserBadge.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
@@ -86,6 +92,8 @@ interface MunicipalityMapDialogProps {
   accentColor: string;
   gisLayers?: GisLayer[];
   kanbanColumns?: readonly KanbanColumn[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
+  showTodoGeometries?: boolean;
   selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
@@ -110,6 +118,8 @@ export function MunicipalityMapDialog({
   accentColor,
   gisLayers = [],
   kanbanColumns,
+  todoFeatureChecks,
+  showTodoGeometries = true,
   selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
@@ -284,6 +294,11 @@ export function MunicipalityMapDialog({
         ? kanbanColumns
         : DEFAULT_KANBAN_COLUMNS,
     [kanbanColumns]
+  );
+
+  const completedCheckKeys = useMemo(
+    () => buildTodoFeatureCheckSet(todoFeatureChecks),
+    [todoFeatureChecks]
   );
 
   const nonTownGisLayers = useMemo(
@@ -781,6 +796,8 @@ export function MunicipalityMapDialog({
             completedBy: nextCompleted ? activeUserSnapshot : null,
             kanbanColumnId: nextColumnId,
             kanbanOrder: todos.length,
+            geometry: selectedTownFeature.geometry,
+            geometrySource: 'town',
           },
         ];
       }
@@ -803,6 +820,9 @@ export function MunicipalityMapDialog({
           completedBy: t.completed ? t.completedBy ?? null : null,
           kanbanColumnId: t.kanbanColumnId,
           kanbanOrder: t.kanbanOrder,
+          ...(t.geometry !== undefined
+            ? { geometry: t.geometry, geometrySource: t.geometrySource ?? null }
+            : {}),
         })),
       });
 
@@ -909,6 +929,9 @@ export function MunicipalityMapDialog({
       completedBy: t.completed ? t.completedBy ?? null : null,
       kanbanColumnId: t.kanbanColumnId,
       kanbanOrder: t.kanbanOrder,
+      ...(t.geometry !== undefined
+        ? { geometry: t.geometry, geometrySource: t.geometrySource ?? null }
+        : {}),
     }));
 
   const handleSaveMunicipalityTodo = async (event: FormEvent) => {
@@ -983,6 +1006,9 @@ export function MunicipalityMapDialog({
 
     const firstCol = effectiveColumns[0];
     const nextCompleted = firstCol ? firstCol.isDone : false;
+    const muniGeometry = activeView?.projection
+      ? buildMunicipalityGeoJsonGeometry(selectedMuni.paths, activeView.projection)
+      : null;
     const nextTodos: TodoItem[] = [
       ...todos,
       {
@@ -1001,6 +1027,9 @@ export function MunicipalityMapDialog({
         completedBy: nextCompleted ? activeUserSnapshot : null,
         kanbanColumnId: firstCol?.id ?? 'todo',
         kanbanOrder: todos.length,
+        ...(muniGeometry
+          ? { geometry: muniGeometry, geometrySource: 'municipality' as const }
+          : {}),
       },
     ];
 
@@ -1409,6 +1438,22 @@ export function MunicipalityMapDialog({
                             );
                           })}
 
+                        <TodoGeometryOverlayLayer
+                          records={
+                            allRecords ??
+                            (record ? { [record.areaCode]: record } : {})
+                          }
+                          kanbanColumns={kanbanColumns}
+                          selectedKanbanColumnIds={selectedKanbanColumnIds}
+                          viewLevel="town"
+                          restrictAreaCode={area.code}
+                          projector={townProjection.projector}
+                          zoom={townViewport.zoom}
+                          visible={showTodoGeometries}
+                          baseStrokeWidth={1.4}
+                          basePointRadius={4.5}
+                        />
+
                         {townOverlayGisLayers.length > 0 && (
                           <GisOverlayLayer
                             layers={townOverlayGisLayers}
@@ -1418,6 +1463,7 @@ export function MunicipalityMapDialog({
                               (record ? { [record.areaCode]: record } : {})
                             }
                             kanbanColumns={kanbanColumns}
+                            todoFeatureChecks={todoFeatureChecks}
                             selectedKanbanColumnIds={selectedKanbanColumnIds}
                             restrictAreaCode={area.code}
                             zoom={townViewport.zoom}
@@ -1810,12 +1856,28 @@ export function MunicipalityMapDialog({
                       );
                     })}
 
+                  {activeView.projection && (
+                    <TodoGeometryOverlayLayer
+                      records={allRecords ?? (record ? { [record.areaCode]: record } : {})}
+                      kanbanColumns={kanbanColumns}
+                      selectedKanbanColumnIds={selectedKanbanColumnIds}
+                      viewLevel="municipality"
+                      restrictAreaCode={area.code}
+                      projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
+                      zoom={zoom}
+                      visible={showTodoGeometries}
+                      baseStrokeWidth={1.2}
+                      basePointRadius={4}
+                    />
+                  )}
+
                   {nonTownGisLayers.length > 0 && activeView.projection && (
                     <GisOverlayLayer
                       layers={nonTownGisLayers}
                       projector={(pt) => projectMunicipalityPoint(pt, activeView.projection!)}
                       records={allRecords ?? (record ? { [record.areaCode]: record } : {})}
                       kanbanColumns={kanbanColumns}
+                      todoFeatureChecks={todoFeatureChecks}
                       selectedKanbanColumnIds={selectedKanbanColumnIds}
                       restrictAreaCode={area.code}
                       zoom={zoom}
@@ -2036,6 +2098,25 @@ export function MunicipalityMapDialog({
                     />
                   </div>
 
+                  <TodoContainedFeaturesChecklist
+                    projectId={projectId}
+                    todo={selectedTodo}
+                    gisLayers={nonTownGisLayers}
+                    completedCheckKeys={completedCheckKeys}
+                    activeUserSnapshot={activeUserSnapshot}
+                    onProjectUpdated={onProjectUpdated}
+                    compact
+                  />
+
+                  <TodoSubTodosChecklist
+                    projectId={projectId}
+                    todo={selectedTodo}
+                    activeUserSnapshot={activeUserSnapshot}
+                    onProjectUpdated={onProjectUpdated}
+                    compact
+                    allowQuickAdd
+                  />
+
                   <div className="mt-4 flex flex-wrap justify-between gap-2 pt-1">
                     <div className="flex flex-wrap gap-1.5">
                       <button
@@ -2106,9 +2187,9 @@ export function MunicipalityMapDialog({
                     {selectedMuniTodos.map((t) => (
                       <li
                         key={t.id}
-                        className="flex items-start justify-between gap-2 px-3 py-2 hover:bg-slate-50"
+                        className="px-3 py-2 hover:bg-slate-50"
                       >
-                        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                        <label className="flex min-w-0 cursor-pointer items-start gap-2">
                           <input
                             type="checkbox"
                             checked={t.completed}
@@ -2116,7 +2197,7 @@ export function MunicipalityMapDialog({
                             onChange={() => void handleToggleMuniTodoItem(t.id)}
                             className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
                           />
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div
                               className={`text-sm font-medium ${
                                 t.completed
@@ -2138,6 +2219,25 @@ export function MunicipalityMapDialog({
                             )}
                           </div>
                         </label>
+                        <div className="pl-6">
+                          <TodoContainedFeaturesChecklist
+                            projectId={projectId}
+                            todo={t}
+                            gisLayers={nonTownGisLayers}
+                            completedCheckKeys={completedCheckKeys}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                          />
+                          <TodoSubTodosChecklist
+                            projectId={projectId}
+                            todo={t}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                            allowQuickAdd
+                          />
+                        </div>
                       </li>
                     ))}
                   </ul>
@@ -2346,6 +2446,28 @@ export function MunicipalityMapDialog({
                           className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
                         />
                       </div>
+
+                      {existingTodo && (
+                        <>
+                          <TodoContainedFeaturesChecklist
+                            projectId={projectId}
+                            todo={existingTodo}
+                            gisLayers={nonTownGisLayers}
+                            completedCheckKeys={completedCheckKeys}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                          />
+                          <TodoSubTodosChecklist
+                            projectId={projectId}
+                            todo={existingTodo}
+                            activeUserSnapshot={activeUserSnapshot}
+                            onProjectUpdated={onProjectUpdated}
+                            compact
+                            allowQuickAdd
+                          />
+                        </>
+                      )}
 
                       <div className="flex justify-end gap-2 pt-1">
                         <button

@@ -8,9 +8,12 @@ import { isValidDateString } from '../src/shared/datetime.ts';
 import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../src/shared/kanban.ts';
 import {
   bboxesIntersect,
+  buildTodoFeatureCheckSet,
   computeFeaturesBBox,
   computeGeometryBBox,
   EXTERNAL_GIS_STORAGE_THRESHOLD,
+  getContainedSyncFeaturesForTodo,
+  makeTodoFeatureCheckKey,
   normalizeGeometry,
 } from '../src/shared/gis.ts';
 import type {
@@ -23,6 +26,7 @@ import type {
   GisFeature,
   GisFeatureQueryParams,
   GisFeatureQueryResult,
+  GisGeometry,
   GisLayer,
   GisStorageType,
   KanbanColumn,
@@ -31,6 +35,11 @@ import type {
   MoveKanbanTodoInput,
   ProjectDetail,
   ProjectSummary,
+  SetTodoFeatureCheckInput,
+  SubTodoInput,
+  SubTodoItem,
+  TodoFeatureCheck,
+  TodoGeometrySource,
   TodoItem,
   UpdateGisLayerInput,
   UpdateProjectInput,
@@ -91,6 +100,20 @@ interface AreaTodoRow {
   completed_at: string | null;
   target_date: string | null;
   sub_area_path: string;
+  geometry_json: string | null;
+  geometry_source: string | null;
+  bbox_min_lng: number | null;
+  bbox_min_lat: number | null;
+  bbox_max_lng: number | null;
+  bbox_max_lat: number | null;
+}
+
+interface TodoFeatureCheckRow {
+  todo_id: string;
+  layer_id: string;
+  feature_id: string;
+  completed: number;
+  completed_at: string | null;
 }
 
 interface KanbanColumnRow {
@@ -216,6 +239,27 @@ function ensureSchema(db: DatabaseSync): void {
       is_done INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS todo_feature_checks (
+      todo_id TEXT NOT NULL,
+      layer_id TEXT NOT NULL,
+      feature_id TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 1,
+      completed_at TEXT DEFAULT NULL,
+      PRIMARY KEY (todo_id, layer_id, feature_id),
+      FOREIGN KEY (todo_id) REFERENCES area_todos(id) ON DELETE CASCADE,
+      FOREIGN KEY (layer_id) REFERENCES gis_layers(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_todo_feature_checks_todo ON todo_feature_checks(todo_id);
+    CREATE INDEX IF NOT EXISTS idx_todo_feature_checks_feature ON todo_feature_checks(layer_id, feature_id);
+    CREATE TABLE IF NOT EXISTS todo_sub_todos (
+      id TEXT PRIMARY KEY,
+      todo_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (todo_id) REFERENCES area_todos(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_todo_sub_todos_todo ON todo_sub_todos(todo_id);
   `);
 
   const metaCols = db.prepare('PRAGMA table_info(project_meta)').all() as Array<{
@@ -262,6 +306,24 @@ function ensureSchema(db: DatabaseSync): void {
   }
   if (!todoColNames.has('sub_area_path')) {
     db.exec("ALTER TABLE area_todos ADD COLUMN sub_area_path TEXT NOT NULL DEFAULT '';");
+  }
+  if (!todoColNames.has('geometry_json')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN geometry_json TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('geometry_source')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN geometry_source TEXT DEFAULT NULL;');
+  }
+  if (!todoColNames.has('bbox_min_lng')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN bbox_min_lng REAL DEFAULT NULL;');
+  }
+  if (!todoColNames.has('bbox_min_lat')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN bbox_min_lat REAL DEFAULT NULL;');
+  }
+  if (!todoColNames.has('bbox_max_lng')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN bbox_max_lng REAL DEFAULT NULL;');
+  }
+  if (!todoColNames.has('bbox_max_lat')) {
+    db.exec('ALTER TABLE area_todos ADD COLUMN bbox_max_lat REAL DEFAULT NULL;');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_area_todos_area_sub_path ON area_todos(area_code, sub_area_path);');
 
@@ -789,10 +851,39 @@ function readProjectDetailFromDb(
   const todoRows = db
     .prepare(
       `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path,
+              geometry_json, geometry_source, bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
        FROM area_todos ORDER BY area_code ASC, sort_order ASC`
     )
     .all() as unknown as AreaTodoRow[];
+
+  const subTodoRows = db
+    .prepare(
+      `SELECT id, todo_id, title, completed, sort_order
+       FROM todo_sub_todos
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as Array<{
+    id: string;
+    todo_id: string;
+    title: string;
+    completed: number;
+    sort_order: number;
+  }>;
+  const subTodosByTodoId = new Map<string, SubTodoItem[]>();
+  for (const row of subTodoRows) {
+    let list = subTodosByTodoId.get(row.todo_id);
+    if (!list) {
+      list = [];
+      subTodosByTodoId.set(row.todo_id, list);
+    }
+    list.push({
+      id: row.id,
+      title: row.title,
+      completed: Boolean(row.completed),
+      sortOrder: Number(row.sort_order ?? 0),
+    });
+  }
 
   const colIdSet = new Set(kanbanColumns.map((c) => c.id));
   const todosByArea = new Map<string, TodoItem[]>();
@@ -807,6 +898,33 @@ function readProjectDetailFromDb(
       todo.kanban_column_id && colIdSet.has(todo.kanban_column_id)
         ? todo.kanban_column_id
         : resolveKanbanColumnId(kanbanColumns, completed);
+    let parsedGeometry: GisGeometry | null | undefined;
+    if (todo.geometry_json) {
+      try {
+        parsedGeometry = normalizeGeometry(JSON.parse(todo.geometry_json));
+      } catch {
+        parsedGeometry = undefined;
+      }
+    }
+    const parsedSource = normalizeTodoGeometrySource(todo.geometry_source);
+    const parsedBBox =
+      parsedGeometry &&
+      todo.bbox_min_lng !== null &&
+      todo.bbox_min_lat !== null &&
+      todo.bbox_max_lng !== null &&
+      todo.bbox_max_lat !== null
+        ? ([
+            Number(todo.bbox_min_lng),
+            Number(todo.bbox_min_lat),
+            Number(todo.bbox_max_lng),
+            Number(todo.bbox_max_lat),
+          ] as GisBBox)
+        : parsedGeometry
+        ? computeGeometryBBox(parsedGeometry)
+        : undefined;
+
+    const subTodos = subTodosByTodoId.get(todo.id);
+
     list.push({
       id: todo.id,
       title: todo.title,
@@ -823,6 +941,10 @@ function readProjectDetailFromDb(
       ...(todo.completed_at ? { completedAt: todo.completed_at } : {}),
       kanbanColumnId,
       kanbanOrder: Number(todo.kanban_order ?? 0),
+      ...(parsedGeometry ? { geometry: parsedGeometry } : {}),
+      ...(parsedGeometry && parsedSource ? { geometrySource: parsedSource } : {}),
+      ...(parsedGeometry && parsedBBox ? { geometryBBox: parsedBBox } : {}),
+      ...(subTodos && subTodos.length > 0 ? { subTodos } : {}),
     });
   }
 
@@ -911,12 +1033,216 @@ function readProjectDetailFromDb(
     };
   });
 
+  const checkRows = db
+    .prepare(
+      `SELECT todo_id, layer_id, feature_id, completed, completed_at
+       FROM todo_feature_checks`
+    )
+    .all() as unknown as TodoFeatureCheckRow[];
+
+  const todoFeatureChecks: TodoFeatureCheck[] = checkRows.map((row) => ({
+    todoId: row.todo_id,
+    layerId: row.layer_id,
+    featureId: row.feature_id,
+    completed: Boolean(row.completed),
+    completedAt: row.completed_at ?? null,
+  }));
+
   return {
     ...summary,
     records,
     gisLayers,
     kanbanColumns,
+    todoFeatureChecks,
   };
+}
+
+const VALID_TODO_GEOMETRY_SOURCES = new Set<TodoGeometrySource>([
+  'prefecture',
+  'country',
+  'municipality',
+  'town',
+  'point',
+  'gis_feature',
+  'custom',
+]);
+
+function normalizeTodoGeometrySource(raw: unknown): TodoGeometrySource | null {
+  return typeof raw === 'string' &&
+    VALID_TODO_GEOMETRY_SOURCES.has(raw as TodoGeometrySource)
+    ? (raw as TodoGeometrySource)
+    : null;
+}
+
+function resolveTodoGeometryColumnsForInsert(options: {
+  inputGeometry?: GisGeometry | null;
+  inputSource?: TodoGeometrySource | null;
+  existingRow?: Pick<
+    AreaTodoRow,
+    | 'geometry_json'
+    | 'geometry_source'
+    | 'bbox_min_lng'
+    | 'bbox_min_lat'
+    | 'bbox_max_lng'
+    | 'bbox_max_lat'
+  >;
+}): {
+  geometryJson: string | null;
+  geometrySource: string | null;
+  bbox: GisBBox | null;
+} {
+  if (options.inputGeometry === null) {
+    return { geometryJson: null, geometrySource: null, bbox: null };
+  }
+  if (options.inputGeometry !== undefined) {
+    const normalized = normalizeGeometry(options.inputGeometry);
+    if (normalized) {
+      const bbox = computeGeometryBBox(normalized);
+      const source =
+        normalizeTodoGeometrySource(options.inputSource) ??
+        (normalized.type === 'Point' ? 'point' : 'custom');
+      return {
+        geometryJson: JSON.stringify(normalized),
+        geometrySource: source,
+        bbox,
+      };
+    }
+  }
+  if (options.existingRow) {
+    const existingBBox =
+      options.existingRow.bbox_min_lng !== null &&
+      options.existingRow.bbox_min_lat !== null &&
+      options.existingRow.bbox_max_lng !== null &&
+      options.existingRow.bbox_max_lat !== null
+        ? ([
+            Number(options.existingRow.bbox_min_lng),
+            Number(options.existingRow.bbox_min_lat),
+            Number(options.existingRow.bbox_max_lng),
+            Number(options.existingRow.bbox_max_lat),
+          ] as GisBBox)
+        : null;
+    return {
+      geometryJson: options.existingRow.geometry_json ?? null,
+      geometrySource: options.existingRow.geometry_source ?? null,
+      bbox: existingBBox,
+    };
+  }
+  return { geometryJson: null, geometrySource: null, bbox: null };
+}
+
+function snapshotTodoFeatureChecksForArea(
+  db: DatabaseSync,
+  areaCode: string
+): TodoFeatureCheckRow[] {
+  return db
+    .prepare(
+      `SELECT c.todo_id, c.layer_id, c.feature_id, c.completed, c.completed_at
+       FROM todo_feature_checks c
+       INNER JOIN area_todos t ON t.id = c.todo_id
+       WHERE t.area_code = ?`
+    )
+    .all(areaCode) as unknown as TodoFeatureCheckRow[];
+}
+
+function restoreTodoFeatureChecks(
+  db: DatabaseSync,
+  checks: readonly TodoFeatureCheckRow[]
+): void {
+  if (checks.length === 0) return;
+  const checkTodo = db.prepare('SELECT id FROM area_todos WHERE id = ?');
+  const checkLayer = db.prepare('SELECT id FROM gis_layers WHERE id = ?');
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO todo_feature_checks (
+       todo_id, layer_id, feature_id, completed, completed_at
+     ) VALUES (?, ?, ?, ?, ?)`
+  );
+  for (const row of checks) {
+    if (!checkTodo.get(row.todo_id) || !checkLayer.get(row.layer_id)) continue;
+    insertStmt.run(
+      row.todo_id,
+      row.layer_id,
+      row.feature_id,
+      row.completed,
+      row.completed_at
+    );
+  }
+}
+
+interface TodoSubTodoRow {
+  id: string;
+  todo_id: string;
+  title: string;
+  completed: number;
+  sort_order: number;
+}
+
+function snapshotTodoSubTodosForArea(
+  db: DatabaseSync,
+  areaCode: string
+): Map<string, TodoSubTodoRow[]> {
+  const rows = db
+    .prepare(
+      `SELECT s.id, s.todo_id, s.title, s.completed, s.sort_order
+       FROM todo_sub_todos s
+       INNER JOIN area_todos t ON t.id = s.todo_id
+       WHERE t.area_code = ?
+       ORDER BY s.sort_order ASC, s.id ASC`
+    )
+    .all(areaCode) as unknown as TodoSubTodoRow[];
+  const map = new Map<string, TodoSubTodoRow[]>();
+  for (const row of rows) {
+    let list = map.get(row.todo_id);
+    if (!list) {
+      list = [];
+      map.set(row.todo_id, list);
+    }
+    list.push(row);
+  }
+  return map;
+}
+
+function saveOrRestoreTodoSubTodos(
+  db: DatabaseSync,
+  todoId: string,
+  inputSubTodos: readonly SubTodoInput[] | undefined,
+  snapshotMap: Map<string, TodoSubTodoRow[]>,
+  forceCompleted?: boolean
+): void {
+  const insertStmt = db.prepare(
+    `INSERT INTO todo_sub_todos (id, todo_id, title, completed, sort_order)
+     VALUES (?, ?, ?, ?, ?)`
+  );
+  if (inputSubTodos !== undefined) {
+    const usedIds = new Set<string>();
+    let order = 0;
+    for (const item of inputSubTodos) {
+      const trimmedTitle = item.title.trim();
+      if (!trimmedTitle) continue;
+      let subId =
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : crypto.randomUUID();
+      if (usedIds.has(subId)) {
+        subId = crypto.randomUUID();
+      }
+      usedIds.add(subId);
+      const completed = forceCompleted || item.completed ? 1 : 0;
+      insertStmt.run(subId, todoId, trimmedTitle, completed, order++);
+    }
+    return;
+  }
+
+  const preserved = snapshotMap.get(todoId);
+  if (!preserved || preserved.length === 0) return;
+  preserved.forEach((row, index) => {
+    insertStmt.run(
+      row.id,
+      todoId,
+      row.title,
+      forceCompleted ? 1 : row.completed,
+      index
+    );
+  });
 }
 
 function applyAreaSettings(
@@ -935,7 +1261,8 @@ function applyAreaSettings(
   );
   const selectTodos = db.prepare(
     `SELECT id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-            completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path
+            completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path,
+            geometry_json, geometry_source, bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
      FROM area_todos WHERE area_code = ? ORDER BY sort_order ASC`
   );
   const selectOtherTodoIds = db.prepare(
@@ -958,8 +1285,9 @@ function applyAreaSettings(
   const insertTodoStmt = db.prepare(
     `INSERT INTO area_todos (
        id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-       completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       completed_by_id, completed_by_name, completed_by_icon, completed_by_color, target_date, sub_area_path,
+       geometry_json, geometry_source, bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   for (const [areaCode, setting] of Object.entries(areaSettings)) {
@@ -1005,6 +1333,10 @@ function applyAreaSettings(
       completedByName: string | null;
       completedByIcon: string | null;
       completedByColor: string | null;
+      geometryJson: string | null;
+      geometrySource: string | null;
+      bbox: GisBBox | null;
+      subTodos?: SubTodoInput[];
     }>;
     if (setting.todos !== undefined) {
       const otherIds = new Set(
@@ -1070,6 +1402,12 @@ function applyAreaSettings(
             ? normalizeSubAreaPath(item.subAreaPath, area.name, area.shortName)
             : matched?.sub_area_path ?? '';
 
+        const geomCols = resolveTodoGeometryColumnsForInsert({
+          inputGeometry: item.geometry,
+          inputSource: item.geometrySource,
+          existingRow: matched,
+        });
+
         return {
           id: todoId,
           title: trimmedTitle,
@@ -1083,6 +1421,10 @@ function applyAreaSettings(
           completedByName: completed && matched ? matched.completed_by_name ?? null : null,
           completedByIcon: completed && matched ? matched.completed_by_icon ?? null : null,
           completedByColor: completed && matched ? matched.completed_by_color ?? null : null,
+          geometryJson: geomCols.geometryJson,
+          geometrySource: geomCols.geometrySource,
+          bbox: geomCols.bbox,
+          subTodos: item.subTodos,
         };
       });
     } else {
@@ -1103,6 +1445,20 @@ function applyAreaSettings(
         completedByName: t.completed_by_name ?? null,
         completedByIcon: t.completed_by_icon ?? null,
         completedByColor: t.completed_by_color ?? null,
+        geometryJson: t.geometry_json ?? null,
+        geometrySource: t.geometry_source ?? null,
+        bbox:
+          t.bbox_min_lng !== null &&
+          t.bbox_min_lat !== null &&
+          t.bbox_max_lng !== null &&
+          t.bbox_max_lat !== null
+            ? ([
+                Number(t.bbox_min_lng),
+                Number(t.bbox_min_lat),
+                Number(t.bbox_max_lng),
+                Number(t.bbox_max_lat),
+              ] as GisBBox)
+            : null,
       }));
     }
 
@@ -1143,6 +1499,8 @@ function applyAreaSettings(
     );
 
     if (setting.todos !== undefined) {
+      const preservedChecks = snapshotTodoFeatureChecksForArea(db, area.code);
+      const preservedSubTodos = snapshotTodoSubTodosForArea(db, area.code);
       deleteAreaTodosStmt.run(area.code);
       nextTodos.forEach((todo, index) => {
         insertTodoStmt.run(
@@ -1159,9 +1517,23 @@ function applyAreaSettings(
           todo.completedByIcon,
           todo.completedByColor,
           todo.targetDate,
-          todo.subAreaPath
+          todo.subAreaPath,
+          todo.geometryJson,
+          todo.geometrySource,
+          todo.bbox ? todo.bbox[0] : null,
+          todo.bbox ? todo.bbox[1] : null,
+          todo.bbox ? todo.bbox[2] : null,
+          todo.bbox ? todo.bbox[3] : null
+        );
+        saveOrRestoreTodoSubTodos(
+          db,
+          todo.id,
+          todo.subTodos,
+          preservedSubTodos,
+          todo.completed === 1
         );
       });
+      restoreTodoFeatureChecks(db, preservedChecks);
     }
   }
 }
@@ -1319,6 +1691,18 @@ export async function createProjectAsync(
           memo: t.memo ?? '',
           ...(t.subAreaPath ? { subAreaPath: t.subAreaPath } : {}),
           ...(t.targetDate ? { targetDate: t.targetDate } : {}),
+          ...(t.geometry !== undefined ? { geometry: t.geometry } : {}),
+          ...(t.geometrySource !== undefined
+            ? { geometrySource: t.geometrySource }
+            : {}),
+          ...(t.subTodos && t.subTodos.length > 0
+            ? {
+                subTodos: t.subTodos.map((s) => ({
+                  title: s.title,
+                  completed: false,
+                })),
+              }
+            : {}),
         };
       }),
     };
@@ -1710,7 +2094,9 @@ export function upsertAreaRecord(
           const kanbanColMap = new Map(kanbanColumns.map((c) => [c.id, c]));
           const existingTodoRows = db
             .prepare(
-              'SELECT id, kanban_column_id, kanban_order, completed, completed_at, target_date, sub_area_path FROM area_todos WHERE area_code = ?'
+              `SELECT id, kanban_column_id, kanban_order, completed, completed_at, target_date, sub_area_path,
+                      geometry_json, geometry_source, bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
+               FROM area_todos WHERE area_code = ?`
             )
             .all(area.code) as Array<{
             id: string;
@@ -1720,17 +2106,26 @@ export function upsertAreaRecord(
             completed_at: string | null;
             target_date: string | null;
             sub_area_path: string;
+            geometry_json: string | null;
+            geometry_source: string | null;
+            bbox_min_lng: number | null;
+            bbox_min_lat: number | null;
+            bbox_max_lng: number | null;
+            bbox_max_lat: number | null;
           }>;
           const existingTodoMap = new Map(existingTodoRows.map((r) => [r.id, r]));
           const nextOrdersByCol = getNextKanbanOrdersByColumn(db);
+          const preservedChecks = snapshotTodoFeatureChecksForArea(db, area.code);
+          const preservedSubTodos = snapshotTodoSubTodosForArea(db, area.code);
 
           db.prepare('DELETE FROM area_todos WHERE area_code = ?').run(area.code);
           const insertTodo = db.prepare(
             `INSERT INTO area_todos (
                id, area_code, title, completed, memo, sort_order, kanban_column_id, kanban_order,
-               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path
+               completed_by_id, completed_by_name, completed_by_icon, completed_by_color, completed_at, target_date, sub_area_path,
+               geometry_json, geometry_source, bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           todos.forEach((todo, index) => {
             const todoId = todo.id && todo.id.trim() ? todo.id.trim() : crypto.randomUUID();
@@ -1782,6 +2177,11 @@ export function upsertAreaRecord(
               todo.subAreaPath !== undefined
                 ? normalizeSubAreaPath(todo.subAreaPath, area.name, area.shortName)
                 : existing?.sub_area_path ?? '';
+            const geomCols = resolveTodoGeometryColumnsForInsert({
+              inputGeometry: todo.geometry,
+              inputSource: todo.geometrySource,
+              existingRow: existing,
+            });
             insertTodo.run(
               todoId,
               area.code,
@@ -1797,9 +2197,23 @@ export function upsertAreaRecord(
               completedBy?.color ?? null,
               completedAt,
               todoTargetDate,
-              todoSubAreaPath
+              todoSubAreaPath,
+              geomCols.geometryJson,
+              geomCols.geometrySource,
+              geomCols.bbox ? geomCols.bbox[0] : null,
+              geomCols.bbox ? geomCols.bbox[1] : null,
+              geomCols.bbox ? geomCols.bbox[2] : null,
+              geomCols.bbox ? geomCols.bbox[3] : null
+            );
+            saveOrRestoreTodoSubTodos(
+              db,
+              todoId,
+              todo.subTodos,
+              preservedSubTodos,
+              completed
             );
           });
+          restoreTodoFeatureChecks(db, preservedChecks);
         }
 
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
@@ -2751,6 +3165,9 @@ export async function deleteGisLayerFeature(
             nextBBox ? nextBBox[3] : null,
             layerId
           );
+          db.prepare(
+            'DELETE FROM todo_feature_checks WHERE layer_id = ? AND feature_id = ?'
+          ).run(layerId, featureId);
           db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
           db.exec('COMMIT');
         } catch (err) {
@@ -2791,6 +3208,9 @@ export async function deleteGisLayerFeature(
           db.exec('ROLLBACK');
           return { status: 'not_found' };
         }
+        db.prepare(
+          'DELETE FROM todo_feature_checks WHERE layer_id = ? AND feature_id = ?'
+        ).run(layerId, featureId);
         refreshSqliteLayerStats(db, layerId);
         db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
         db.exec('COMMIT');
@@ -3227,4 +3647,524 @@ export async function bulkDeleteProjectTodos(
     return null;
   }
   return { project, deletedCount: dbResult.deletedIdSet.size };
+}
+
+export async function syncFeatureChecksForCompletedTodosAsync(
+  dataDir: string,
+  projectId: string,
+  completedTodoIds: readonly string[]
+): Promise<ProjectDetail | null> {
+  if (!isValidProjectId(projectId)) {
+    return null;
+  }
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return null;
+  }
+  const targetIdSet = new Set(
+    completedTodoIds.map((id) => id.trim()).filter(Boolean)
+  );
+  if (targetIdSet.size === 0) {
+    return project;
+  }
+
+  const completedParentIds: string[] = [];
+  const pairsToMark: Array<{ todoId: string; layerId: string; featureId: string }> = [];
+  for (const record of Object.values(project.records)) {
+    for (const todo of record.todos) {
+      if (!targetIdSet.has(todo.id) || !todo.completed) continue;
+      completedParentIds.push(todo.id);
+      const contained = getContainedSyncFeaturesForTodo(todo, project.gisLayers);
+      for (const item of contained) {
+        pairsToMark.push({
+          todoId: todo.id,
+          layerId: item.layer.id,
+          featureId: item.feature.id,
+        });
+      }
+    }
+  }
+
+  if (pairsToMark.length === 0 && completedParentIds.length === 0) {
+    return project;
+  }
+
+  const now = new Date().toISOString();
+  withProjectDb(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) return;
+      const upsertStmt = db.prepare(
+        `INSERT INTO todo_feature_checks (todo_id, layer_id, feature_id, completed, completed_at)
+         VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT(todo_id, layer_id, feature_id) DO UPDATE SET
+           completed = 1,
+           completed_at = COALESCE(completed_at, excluded.completed_at)`
+      );
+      const markSubTodosStmt = db.prepare(
+        'UPDATE todo_sub_todos SET completed = 1 WHERE todo_id = ?'
+      );
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const p of pairsToMark) {
+          upsertStmt.run(p.todoId, p.layerId, p.featureId, now);
+        }
+        for (const parentId of completedParentIds) {
+          markSubTodosStmt.run(parentId);
+        }
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  return getProjectAsync(dataDir, projectId);
+}
+
+function reconcileParentTodoCompletionInDb(
+  db: DatabaseSync,
+  todoId: string,
+  containedFeatures: ReadonlyArray<{ completed: boolean }>,
+  actor: UserSnapshot | null | undefined,
+  now: string
+): void {
+  const todoRow = db
+    .prepare(
+      `SELECT id, completed, kanban_column_id, completed_at,
+              completed_by_id, completed_by_name, completed_by_icon, completed_by_color
+       FROM area_todos WHERE id = ?`
+    )
+    .get(todoId) as
+    | {
+        id: string;
+        completed: number;
+        kanban_column_id: string | null;
+        completed_at: string | null;
+        completed_by_id: string | null;
+        completed_by_name: string | null;
+        completed_by_icon: string | null;
+        completed_by_color: string | null;
+      }
+    | undefined;
+  if (!todoRow) return;
+
+  const subRows = db
+    .prepare('SELECT completed FROM todo_sub_todos WHERE todo_id = ?')
+    .all(todoId) as Array<{ completed: number }>;
+
+  const totalCount = containedFeatures.length + subRows.length;
+  if (totalCount === 0) return;
+
+  const allCompleted =
+    containedFeatures.every((item) => item.completed) &&
+    subRows.every((s) => Number(s.completed) === 1);
+  const anyCompleted =
+    containedFeatures.some((item) => item.completed) ||
+    subRows.some((s) => Number(s.completed) === 1);
+
+  const columns = readKanbanColumnsFromDb(db);
+  if (columns.length === 0) return;
+
+  if (allCompleted && todoRow.completed !== 1) {
+    const doneCol = columns.find((c) => c.isDone) ?? columns[columns.length - 1];
+    if (!doneCol) return;
+    const maxOrderRow = db
+      .prepare(
+        'SELECT COALESCE(MAX(kanban_order), -1) AS max_order FROM area_todos WHERE kanban_column_id = ?'
+      )
+      .get(doneCol.id) as { max_order: number } | undefined;
+    const nextOrder = Number(maxOrderRow?.max_order ?? -1) + 1;
+    const completedBy =
+      actor !== undefined
+        ? actor
+          ? buildUserSnapshot(actor.id, actor.name, actor.icon, actor.color)
+          : null
+        : buildUserSnapshot(
+            todoRow.completed_by_id,
+            todoRow.completed_by_name,
+            todoRow.completed_by_icon,
+            todoRow.completed_by_color
+          );
+    db.prepare(
+      `UPDATE area_todos
+       SET completed = 1, kanban_column_id = ?, kanban_order = ?,
+           completed_by_id = ?, completed_by_name = ?, completed_by_icon = ?, completed_by_color = ?,
+           completed_at = ?
+       WHERE id = ?`
+    ).run(
+      doneCol.id,
+      nextOrder,
+      completedBy?.id ?? null,
+      completedBy?.name ?? null,
+      completedBy?.icon ?? null,
+      completedBy?.color ?? null,
+      todoRow.completed_at ?? now,
+      todoId
+    );
+  } else if (!allCompleted && todoRow.completed === 1) {
+    const nonDoneCols = columns.filter((c) => !c.isDone);
+    const targetCol =
+      nonDoneCols.length === 0
+        ? columns[0]
+        : anyCompleted && nonDoneCols.length > 1
+        ? nonDoneCols[1]
+        : nonDoneCols[0];
+    if (!targetCol) return;
+    const maxOrderRow = db
+      .prepare(
+        'SELECT COALESCE(MAX(kanban_order), -1) AS max_order FROM area_todos WHERE kanban_column_id = ?'
+      )
+      .get(targetCol.id) as { max_order: number } | undefined;
+    const nextOrder = Number(maxOrderRow?.max_order ?? -1) + 1;
+    db.prepare(
+      `UPDATE area_todos
+       SET completed = 0, kanban_column_id = ?, kanban_order = ?,
+           completed_by_id = NULL, completed_by_name = NULL, completed_by_icon = NULL, completed_by_color = NULL,
+           completed_at = NULL
+       WHERE id = ?`
+    ).run(targetCol.id, nextOrder, todoId);
+  }
+}
+
+export async function setTodoFeatureCheck(
+  dataDir: string,
+  projectId: string,
+  todoId: string,
+  input: SetTodoFeatureCheckInput
+): Promise<GisMutationResult> {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return { status: 'not_found' };
+  }
+
+  let targetTodo: TodoItem | undefined;
+  for (const record of Object.values(project.records)) {
+    const found = record.todos.find((t) => t.id === todoId);
+    if (found) {
+      targetTodo = found;
+      break;
+    }
+  }
+  const targetLayer = project.gisLayers.find((l) => l.id === input.layerId);
+  const targetFeatureExists = targetLayer?.features.some(
+    (f) => f.id === input.featureId
+  );
+  if (!targetTodo || !targetLayer || !targetFeatureExists) {
+    return { status: 'not_found' };
+  }
+
+  const checkKey = makeTodoFeatureCheckKey(todoId, input.layerId, input.featureId);
+  const nextCheckSet = buildTodoFeatureCheckSet(project.todoFeatureChecks);
+  if (input.completed) {
+    nextCheckSet.add(checkKey);
+  } else {
+    nextCheckSet.delete(checkKey);
+  }
+
+  const contained = getContainedSyncFeaturesForTodo(
+    targetTodo,
+    project.gisLayers,
+    nextCheckSet
+  );
+
+  const now = new Date().toISOString();
+  const dbOutcome = withProjectDb<'ok' | 'not_found'>(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) return 'not_found';
+
+      const exists = db
+        .prepare('SELECT id FROM area_todos WHERE id = ?')
+        .get(todoId);
+      if (!exists) return 'not_found';
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (input.completed) {
+          db.prepare(
+            `INSERT INTO todo_feature_checks (todo_id, layer_id, feature_id, completed, completed_at)
+             VALUES (?, ?, ?, 1, ?)
+             ON CONFLICT(todo_id, layer_id, feature_id) DO UPDATE SET
+               completed = 1,
+               completed_at = COALESCE(completed_at, excluded.completed_at)`
+          ).run(todoId, input.layerId, input.featureId, now);
+        } else {
+          db.prepare(
+            'DELETE FROM todo_feature_checks WHERE todo_id = ? AND layer_id = ? AND feature_id = ?'
+          ).run(todoId, input.layerId, input.featureId);
+        }
+
+        reconcileParentTodoCompletionInDb(db, todoId, contained, input.actor, now);
+
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+        return 'ok';
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (dbOutcome !== 'ok') {
+    return { status: 'not_found' };
+  }
+  const updated = await getProjectAsync(dataDir, projectId);
+  return updated ? { status: 'ok', project: updated } : { status: 'not_found' };
+}
+
+export async function addTodoSubTodo(
+  dataDir: string,
+  projectId: string,
+  todoId: string,
+  input: { title: string; actor?: UserSnapshot | null }
+): Promise<GisMutationResult> {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return { status: 'not_found' };
+  }
+  let targetTodo: TodoItem | undefined;
+  for (const record of Object.values(project.records)) {
+    const found = record.todos.find((t) => t.id === todoId);
+    if (found) {
+      targetTodo = found;
+      break;
+    }
+  }
+  if (!targetTodo) {
+    return { status: 'not_found' };
+  }
+
+  const trimmedTitle = input.title.trim();
+  const checkSet = buildTodoFeatureCheckSet(project.todoFeatureChecks);
+  const contained = getContainedSyncFeaturesForTodo(
+    targetTodo,
+    project.gisLayers,
+    checkSet
+  );
+  const now = new Date().toISOString();
+
+  const dbOutcome = withProjectDb<'ok' | 'not_found'>(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) return 'not_found';
+      const exists = db
+        .prepare('SELECT id FROM area_todos WHERE id = ?')
+        .get(todoId);
+      if (!exists) return 'not_found';
+
+      const maxRow = db
+        .prepare(
+          'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM todo_sub_todos WHERE todo_id = ?'
+        )
+        .get(todoId) as { max_order: number } | undefined;
+      const nextOrder = Number(maxRow?.max_order ?? -1) + 1;
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `INSERT INTO todo_sub_todos (id, todo_id, title, completed, sort_order)
+           VALUES (?, ?, ?, 0, ?)`
+        ).run(crypto.randomUUID(), todoId, trimmedTitle, nextOrder);
+
+        reconcileParentTodoCompletionInDb(db, todoId, contained, input.actor, now);
+
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+        return 'ok';
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (dbOutcome !== 'ok') {
+    return { status: 'not_found' };
+  }
+  const updated = await getProjectAsync(dataDir, projectId);
+  return updated ? { status: 'ok', project: updated } : { status: 'not_found' };
+}
+
+export async function updateTodoSubTodo(
+  dataDir: string,
+  projectId: string,
+  todoId: string,
+  subTodoId: string,
+  input: { title?: string; completed?: boolean; actor?: UserSnapshot | null }
+): Promise<GisMutationResult> {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return { status: 'not_found' };
+  }
+  let targetTodo: TodoItem | undefined;
+  for (const record of Object.values(project.records)) {
+    const found = record.todos.find((t) => t.id === todoId);
+    if (found) {
+      targetTodo = found;
+      break;
+    }
+  }
+  if (!targetTodo) {
+    return { status: 'not_found' };
+  }
+
+  const checkSet = buildTodoFeatureCheckSet(project.todoFeatureChecks);
+  const contained = getContainedSyncFeaturesForTodo(
+    targetTodo,
+    project.gisLayers,
+    checkSet
+  );
+  const now = new Date().toISOString();
+
+  const dbOutcome = withProjectDb<'ok' | 'not_found'>(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) return 'not_found';
+      const existingSub = db
+        .prepare('SELECT id, title, completed FROM todo_sub_todos WHERE id = ? AND todo_id = ?')
+        .get(subTodoId, todoId) as
+        | { id: string; title: string; completed: number }
+        | undefined;
+      if (!existingSub) return 'not_found';
+
+      const nextTitle =
+        input.title !== undefined ? input.title.trim() : existingSub.title;
+      const nextCompleted =
+        input.completed !== undefined
+          ? input.completed
+            ? 1
+            : 0
+          : existingSub.completed;
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          'UPDATE todo_sub_todos SET title = ?, completed = ? WHERE id = ? AND todo_id = ?'
+        ).run(nextTitle, nextCompleted, subTodoId, todoId);
+
+        if (input.completed !== undefined) {
+          reconcileParentTodoCompletionInDb(db, todoId, contained, input.actor, now);
+        }
+
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+        return 'ok';
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (dbOutcome !== 'ok') {
+    return { status: 'not_found' };
+  }
+  const updated = await getProjectAsync(dataDir, projectId);
+  return updated ? { status: 'ok', project: updated } : { status: 'not_found' };
+}
+
+export async function deleteTodoSubTodo(
+  dataDir: string,
+  projectId: string,
+  todoId: string,
+  subTodoId: string,
+  actor?: UserSnapshot | null
+): Promise<GisMutationResult> {
+  if (!isValidProjectId(projectId)) {
+    return { status: 'not_found' };
+  }
+  const project = await getProjectAsync(dataDir, projectId);
+  if (!project) {
+    return { status: 'not_found' };
+  }
+  let targetTodo: TodoItem | undefined;
+  for (const record of Object.values(project.records)) {
+    const found = record.todos.find((t) => t.id === todoId);
+    if (found) {
+      targetTodo = found;
+      break;
+    }
+  }
+  if (!targetTodo) {
+    return { status: 'not_found' };
+  }
+
+  const checkSet = buildTodoFeatureCheckSet(project.todoFeatureChecks);
+  const contained = getContainedSyncFeaturesForTodo(
+    targetTodo,
+    project.gisLayers,
+    checkSet
+  );
+  const now = new Date().toISOString();
+
+  const dbOutcome = withProjectDb<'ok' | 'not_found'>(
+    dataDir,
+    projectId,
+    (db) => {
+      const meta = db
+        .prepare('SELECT id FROM project_meta LIMIT 1')
+        .get() as { id: string } | undefined;
+      if (!meta) return 'not_found';
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db
+          .prepare('DELETE FROM todo_sub_todos WHERE id = ? AND todo_id = ?')
+          .run(subTodoId, todoId);
+        if (info.changes === 0) {
+          db.exec('ROLLBACK');
+          return 'not_found';
+        }
+
+        reconcileParentTodoCompletionInDb(db, todoId, contained, actor, now);
+
+        db.prepare('UPDATE project_meta SET updated_at = ? WHERE id = ?').run(now, meta.id);
+        db.exec('COMMIT');
+        return 'ok';
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    { requireExistingMeta: true }
+  );
+
+  if (dbOutcome !== 'ok') {
+    return { status: 'not_found' };
+  }
+  const updated = await getProjectAsync(dataDir, projectId);
+  return updated ? { status: 'ok', project: updated } : { status: 'not_found' };
 }

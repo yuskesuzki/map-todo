@@ -8,11 +8,17 @@ import {
   computeZoomedViewBox,
   projectWorldPoint,
 } from '../shared/gis.ts';
-import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
+import type {
+  AreaRecord,
+  GisLayer,
+  KanbanColumn,
+  TodoFeatureCheck,
+} from '../shared/types.ts';
 import {
   GisOverlayLayer,
   type GisFeatureSelection,
 } from './GisOverlayLayer.tsx';
+import { TodoGeometryOverlayLayer } from './TodoGeometryOverlayLayer.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
 interface WorldMapProps {
@@ -21,6 +27,8 @@ interface WorldMapProps {
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
   kanbanColumns?: readonly KanbanColumn[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
+  showTodoGeometries?: boolean;
   selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
@@ -34,6 +42,8 @@ export function WorldMap({
   highlightedAreaCode,
   gisLayers = [],
   kanbanColumns,
+  todoFeatureChecks,
+  showTodoGeometries = true,
   selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
@@ -222,12 +232,24 @@ export function WorldMap({
                 </g>
               );
             })}
+            <TodoGeometryOverlayLayer
+              records={records}
+              kanbanColumns={kanbanColumns}
+              selectedKanbanColumnIds={selectedKanbanColumnIds}
+              viewLevel="country"
+              projector={projectWorldPoint}
+              zoom={zoom}
+              visible={showTodoGeometries}
+              baseStrokeWidth={1.2}
+              basePointRadius={3.8}
+            />
             {gisLayers.length > 0 && (
               <GisOverlayLayer
                 layers={gisLayers}
                 projector={projectWorldPoint}
                 records={records}
                 kanbanColumns={kanbanColumns}
+                todoFeatureChecks={todoFeatureChecks}
                 selectedKanbanColumnIds={selectedKanbanColumnIds}
                 zoom={zoom}
                 baseStrokeWidth={1.4}

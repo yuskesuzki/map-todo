@@ -50,6 +50,60 @@ export interface KanbanColumnInput {
   isDone?: boolean;
 }
 
+export type GisGeometryType =
+  | 'Point'
+  | 'MultiPoint'
+  | 'LineString'
+  | 'MultiLineString'
+  | 'Polygon'
+  | 'MultiPolygon';
+
+export type GisStorageType = 'sqlite' | 'flatgeobuf';
+
+export type GisBBox = [number, number, number, number];
+
+export interface GisGeometry {
+  type: GisGeometryType;
+  coordinates: unknown;
+}
+
+export type TodoGeometrySource =
+  | 'prefecture'
+  | 'country'
+  | 'municipality'
+  | 'town'
+  | 'point'
+  | 'gis_feature'
+  | 'custom';
+
+export interface TodoFeatureCheck {
+  todoId: string;
+  layerId: string;
+  featureId: string;
+  completed: boolean;
+  completedAt: string | null;
+}
+
+export interface SetTodoFeatureCheckInput {
+  layerId: string;
+  featureId: string;
+  completed: boolean;
+  actor?: UserSnapshot | null;
+}
+
+export interface SubTodoItem {
+  id: string;
+  title: string;
+  completed: boolean;
+  sortOrder: number;
+}
+
+export interface SubTodoInput {
+  id?: string;
+  title: string;
+  completed?: boolean;
+}
+
 export interface TodoItem {
   id: string;
   title: string;
@@ -61,6 +115,10 @@ export interface TodoItem {
   completedAt?: string | null;
   kanbanColumnId: string;
   kanbanOrder: number;
+  geometry?: GisGeometry | null;
+  geometrySource?: TodoGeometrySource | null;
+  geometryBBox?: GisBBox | null;
+  subTodos?: SubTodoItem[];
 }
 
 export interface AreaRecord {
@@ -94,24 +152,9 @@ export interface ProjectSummary {
   updatedAt: string;
 }
 
-export type GisGeometryType =
-  | 'Point'
-  | 'MultiPoint'
-  | 'LineString'
-  | 'MultiLineString'
-  | 'Polygon'
-  | 'MultiPolygon';
-
-export type GisStorageType = 'sqlite' | 'flatgeobuf';
-
-export type GisBBox = [number, number, number, number];
-
 export interface GisFeature {
   id: string;
-  geometry: {
-    type: GisGeometryType;
-    coordinates: unknown;
-  };
+  geometry: GisGeometry;
   properties: Record<string, unknown>;
 }
 
@@ -182,6 +225,7 @@ export interface ProjectDetail extends ProjectSummary {
   records: Record<string, AreaRecord>;
   gisLayers: GisLayer[];
   kanbanColumns: KanbanColumn[];
+  todoFeatureChecks: TodoFeatureCheck[];
 }
 
 export interface AreaTodoSettingInput {
@@ -191,6 +235,9 @@ export interface AreaTodoSettingInput {
   subAreaPath?: string | null;
   targetDate?: string | null;
   kanbanColumnId?: string;
+  geometry?: GisGeometry | null;
+  geometrySource?: TodoGeometrySource | null;
+  subTodos?: SubTodoInput[];
 }
 
 export interface AreaSettingInput {
@@ -235,6 +282,9 @@ export interface UpsertAreaTodoInput {
   completedBy?: UserSnapshot | null;
   kanbanColumnId?: string;
   kanbanOrder?: number;
+  geometry?: GisGeometry | null;
+  geometrySource?: TodoGeometrySource | null;
+  subTodos?: SubTodoInput[];
 }
 
 export interface BulkDeleteTodosInput {

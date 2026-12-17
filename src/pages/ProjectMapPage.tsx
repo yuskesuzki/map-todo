@@ -103,6 +103,7 @@ export function ProjectMapPage() {
   const [selectedKanbanColumnIds, setSelectedKanbanColumnIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [showTodoGeometries, setShowTodoGeometries] = useState(true);
 
   const toggleKanbanColumnFilter = (columnId: string) => {
     setSelectedKanbanColumnIds((prev) => {
@@ -585,46 +586,63 @@ export function ProjectMapPage() {
       ) : (
         <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
         <section className="space-y-3 lg:col-span-8 xl:col-span-9">
-          {project.gisLayers.some((l) => l.todoSyncEnabled) && (
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 shadow-2xs">
-              <span className="text-[11px] font-bold text-slate-600">
-                カンバン地物絞込:
-              </span>
-              <button
-                type="button"
-                onClick={() => setSelectedKanbanColumnIds(new Set())}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                  selectedKanbanColumnIds.size === 0
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                すべて表示
-              </button>
-              {project.kanbanColumns.map((col) => {
-                const active = selectedKanbanColumnIds.has(col.id);
-                return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 shadow-2xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {project.gisLayers.some((l) => l.todoSyncEnabled) && (
+                <>
+                  <span className="text-[11px] font-bold text-slate-600">
+                    カンバン地物絞込:
+                  </span>
                   <button
-                    key={col.id}
                     type="button"
-                    onClick={() => toggleKanbanColumnFilter(col.id)}
-                    aria-pressed={active}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                      active
-                        ? 'border-slate-900 bg-slate-900 text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    onClick={() => setSelectedKanbanColumnIds(new Set())}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      selectedKanbanColumnIds.size === 0
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: col.color }}
-                    />
-                    {col.name}
+                    すべて表示
                   </button>
-                );
-              })}
+                  {project.kanbanColumns.map((col) => {
+                    const active = selectedKanbanColumnIds.has(col.id);
+                    return (
+                      <button
+                        key={col.id}
+                        type="button"
+                        onClick={() => toggleKanbanColumnFilter(col.id)}
+                        aria-pressed={active}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'border-slate-900 bg-slate-900 text-white'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: col.color }}
+                        />
+                        {col.name}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
-          )}
+            <button
+              type="button"
+              onClick={() => setShowTodoGeometries((prev) => !prev)}
+              aria-pressed={showTodoGeometries}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                showTodoGeometries
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <MapIcon className="h-3.5 w-3.5" />
+              ToDo範囲オーバーレイ: {showTodoGeometries ? 'ON' : 'OFF'}
+            </button>
+          </div>
           {project.mapType === 'world' ? (
             <Suspense
               fallback={
@@ -636,6 +654,8 @@ export function ProjectMapPage() {
               <WorldMap
                 records={project.records}
                 kanbanColumns={project.kanbanColumns}
+                todoFeatureChecks={project.todoFeatureChecks}
+                showTodoGeometries={showTodoGeometries}
                 selectedKanbanColumnIds={selectedKanbanColumnIds}
                 accentColor={project.color}
                 highlightedAreaCode={hoveredAreaCode}
@@ -654,6 +674,8 @@ export function ProjectMapPage() {
             <JapanMap
               records={project.records}
               kanbanColumns={project.kanbanColumns}
+              todoFeatureChecks={project.todoFeatureChecks}
+              showTodoGeometries={showTodoGeometries}
               selectedKanbanColumnIds={selectedKanbanColumnIds}
               accentColor={project.color}
               highlightedAreaCode={hoveredAreaCode}
@@ -881,15 +903,18 @@ export function ProjectMapPage() {
       />
 
       <AreaDialog
+        projectId={project.id}
         mapType={project.mapType}
         area={selectedArea}
         record={selectedAreaCode ? project.records[selectedAreaCode] : undefined}
         gisLayers={project.gisLayers}
+        todoFeatureChecks={project.todoFeatureChecks}
         kanbanColumns={project.kanbanColumns}
         accentColor={project.color}
         users={users}
         selectedUserId={activeUserId}
         onSelectUserId={setActiveUserId}
+        onProjectUpdated={(updated) => setProject(updated)}
         isSubmitting={dialogSubmitting}
         errorMessage={dialogError}
         onClose={() => setSelectedAreaCode(null)}
@@ -915,6 +940,8 @@ export function ProjectMapPage() {
         accentColor={project.color}
         gisLayers={project.gisLayers}
         kanbanColumns={project.kanbanColumns}
+        todoFeatureChecks={project.todoFeatureChecks}
+        showTodoGeometries={showTodoGeometries}
         selectedKanbanColumnIds={selectedKanbanColumnIds}
         selectedGisFeatureKey={
           selectedGisFeature
@@ -967,10 +994,14 @@ export function ProjectMapPage() {
       />
 
       <GisFeaturePopup
+        projectId={project.id}
         selection={selectedGisFeature}
         records={project.records}
         kanbanColumns={project.kanbanColumns}
+        todoFeatureChecks={project.todoFeatureChecks}
         allLayers={project.gisLayers}
+        activeUserSnapshot={activeUserSnapshot}
+        onProjectUpdated={(updated) => setProject(updated)}
         onClose={() => setSelectedGisFeature(null)}
       />
 

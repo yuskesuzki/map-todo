@@ -11,11 +11,17 @@ import {
   filterOutTownBlockLayers,
   projectJapanPoint,
 } from '../shared/gis.ts';
-import type { AreaRecord, GisLayer, KanbanColumn } from '../shared/types.ts';
+import type {
+  AreaRecord,
+  GisLayer,
+  KanbanColumn,
+  TodoFeatureCheck,
+} from '../shared/types.ts';
 import {
   GisOverlayLayer,
   type GisFeatureSelection,
 } from './GisOverlayLayer.tsx';
+import { TodoGeometryOverlayLayer } from './TodoGeometryOverlayLayer.tsx';
 import { useMapViewport } from './useMapViewport.ts';
 
 interface JapanMapProps {
@@ -24,6 +30,8 @@ interface JapanMapProps {
   highlightedAreaCode: string | null;
   gisLayers?: GisLayer[];
   kanbanColumns?: readonly KanbanColumn[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
+  showTodoGeometries?: boolean;
   selectedKanbanColumnIds?: ReadonlySet<string>;
   selectedGisFeatureKey?: string | null;
   onSelectGisFeature?: (selection: GisFeatureSelection) => void;
@@ -37,6 +45,8 @@ export function JapanMap({
   highlightedAreaCode,
   gisLayers = [],
   kanbanColumns,
+  todoFeatureChecks,
+  showTodoGeometries = true,
   selectedKanbanColumnIds,
   selectedGisFeatureKey,
   onSelectGisFeature,
@@ -254,12 +264,25 @@ export function JapanMap({
               })}
             </g>
 
+            <TodoGeometryOverlayLayer
+              records={records}
+              kanbanColumns={kanbanColumns}
+              selectedKanbanColumnIds={selectedKanbanColumnIds}
+              viewLevel="prefecture"
+              projector={projectJapanPoint}
+              zoom={zoom}
+              visible={showTodoGeometries}
+              baseStrokeWidth={1.6}
+              basePointRadius={5}
+            />
+
             {visibleOverlayLayers.length > 0 && (
               <GisOverlayLayer
                 layers={visibleOverlayLayers}
                 projector={projectJapanPoint}
                 records={records}
                 kanbanColumns={kanbanColumns}
+                todoFeatureChecks={todoFeatureChecks}
                 selectedKanbanColumnIds={selectedKanbanColumnIds}
                 zoom={zoom}
                 baseStrokeWidth={2}

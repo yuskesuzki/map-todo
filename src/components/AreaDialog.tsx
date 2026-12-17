@@ -21,6 +21,7 @@ import {
   getLocalDateTimeInputValue,
   toDateTimeInputValue,
 } from '../shared/datetime.ts';
+import { buildTodoFeatureCheckSet } from '../shared/gis.ts';
 import { DEFAULT_KANBAN_COLUMNS, resolveKanbanColumnId } from '../shared/kanban.ts';
 import type {
   AreaInfo,
@@ -29,25 +30,32 @@ import type {
   KanbanColumn,
   MapType,
   MasterUser,
+  ProjectDetail,
+  TodoFeatureCheck,
   TodoItem,
   UpsertAreaRecordInput,
   UserSnapshot,
 } from '../shared/types.ts';
 import { TargetDateBadge } from './TargetDateBadge.tsx';
+import { TodoContainedFeaturesChecklist } from './TodoContainedFeaturesChecklist.tsx';
 import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
+import { TodoSubTodosChecklist } from './TodoSubTodosChecklist.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
 interface AreaDialogProps {
+  projectId?: string;
   mapType: MapType;
   area: AreaInfo | null;
   record?: AreaRecord;
   gisLayers?: GisLayer[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
   kanbanColumns?: KanbanColumn[];
   accentColor: string;
   users: MasterUser[];
   selectedUserId: string | null;
   onSelectUserId: (userId: string | null) => void;
+  onProjectUpdated?: (updated: ProjectDetail) => void;
   isSubmitting: boolean;
   errorMessage: string | null;
   onClose: () => void;
@@ -59,15 +67,18 @@ interface AreaDialogProps {
 }
 
 export function AreaDialog({
+  projectId,
   mapType,
   area,
   record,
   gisLayers = [],
+  todoFeatureChecks = [],
   kanbanColumns,
   accentColor,
   users,
   selectedUserId,
   onSelectUserId,
+  onProjectUpdated,
   isSubmitting,
   errorMessage,
   onClose,
@@ -166,6 +177,11 @@ export function AreaDialog({
       color: found.color,
     };
   }, [users, selectedUserId]);
+
+  const completedCheckKeys = useMemo(
+    () => buildTodoFeatureCheckSet(todoFeatureChecks),
+    [todoFeatureChecks]
+  );
 
   if (!area) {
     return null;
@@ -272,6 +288,21 @@ export function AreaDialog({
         completedBy: t.completed ? t.completedBy ?? null : null,
         kanbanColumnId: t.kanbanColumnId,
         kanbanOrder: t.kanbanOrder,
+        ...(t.geometry !== undefined
+          ? {
+              geometry: t.geometry,
+              geometrySource: t.geometrySource ?? null,
+            }
+          : {}),
+        ...(t.subTodos !== undefined
+          ? {
+              subTodos: t.subTodos.map((s) => ({
+                id: s.id,
+                title: s.title,
+                completed: s.completed,
+              })),
+            }
+          : {}),
       })),
     });
   };
@@ -512,9 +543,9 @@ export function AreaDialog({
                       visibleTodos.map((todo) => {
                         const isMemoEditing = Boolean(editingMemoTodoIds[todo.id]);
                         const hasMemo = todo.memo.trim().length > 0;
-                        const hasLocation = Boolean(
-                          findTodoGisFeature(gisLayers, todo.id, todo.title)
-                        );
+                        const hasLocation =
+                          Boolean(todo.geometry) ||
+                          Boolean(findTodoGisFeature(gisLayers, todo.id, todo.title));
 
                         return (
                           <li
@@ -622,6 +653,26 @@ export function AreaDialog({
                               >
                                 <Pencil className="h-3.5 w-3.5" />
                               </button>
+                            </div>
+
+                            <div className="pl-6">
+                              <TodoContainedFeaturesChecklist
+                                projectId={projectId}
+                                todo={todo}
+                                gisLayers={gisLayers}
+                                completedCheckKeys={completedCheckKeys}
+                                activeUserSnapshot={activeUserSnapshot}
+                                onProjectUpdated={onProjectUpdated}
+                                compact
+                              />
+                              <TodoSubTodosChecklist
+                                projectId={projectId}
+                                todo={todo}
+                                activeUserSnapshot={activeUserSnapshot}
+                                onProjectUpdated={onProjectUpdated}
+                                compact
+                                allowQuickAdd
+                              />
                             </div>
 
                             {isMemoEditing ? (
@@ -866,7 +917,16 @@ export function AreaDialog({
 
       <TodoEditDialog
         open={Boolean(editingTodo)}
-        todo={editingTodo}
+        todo={
+          editingTodo
+            ? todos.find((t) => t.id === editingTodo.id) ?? editingTodo
+            : null
+        }
+        projectId={projectId}
+        gisLayers={gisLayers}
+        todoFeatureChecks={todoFeatureChecks}
+        activeUserSnapshot={activeUserSnapshot}
+        onProjectUpdated={onProjectUpdated}
         areaName={area.name}
         areaShortName={area.shortName}
         areaCode={area.code}
@@ -898,6 +958,18 @@ export function AreaDialog({
                     completedBy: nextCompleted
                       ? t.completedBy ?? activeUserSnapshot
                       : null,
+                    ...(values.geometry !== undefined
+                      ? {
+                          geometry: values.geometry,
+                          geometrySource: values.geometrySource ?? null,
+                        }
+                      : {}),
+                    subTodos: values.subTodos.map((s, idx) => ({
+                      id: s.id ?? crypto.randomUUID(),
+                      title: s.title,
+                      completed: Boolean(s.completed),
+                      sortOrder: idx,
+                    })),
                   }
                 : t
             )

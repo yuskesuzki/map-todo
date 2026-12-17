@@ -176,6 +176,9 @@ export function GisTodoGeneratorDialog({
             title: r.title,
             memo: r.memo,
             ...(subAreaPath ? { subAreaPath } : {}),
+            ...(feat
+              ? { geometry: feat.geometry, geometrySource: 'gis_feature' as const }
+              : {}),
           };
         }),
         project.records

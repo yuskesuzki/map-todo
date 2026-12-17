@@ -1,14 +1,60 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Layers, MapPin, Plus, Trash2, X } from 'lucide-react';
 import { JAPAN_MUNICIPALITIES_BY_PREF } from '../data/japanMunicipalities.ts';
 import { normalizeSubAreaPath } from '../shared/areas.ts';
 import { formatTargetDate } from '../shared/datetime.ts';
+import {
+  buildTodoFeatureCheckSet,
+  computeGeometryBBox,
+  getFeatureLabel,
+} from '../shared/gis.ts';
 import { resolveKanbanColumnId } from '../shared/kanban.ts';
-import type { KanbanColumn, MapType, TodoItem } from '../shared/types.ts';
+import type {
+  GisGeometry,
+  GisLayer,
+  KanbanColumn,
+  MapType,
+  ProjectDetail,
+  SubTodoInput,
+  TodoFeatureCheck,
+  TodoGeometrySource,
+  TodoItem,
+  UserSnapshot,
+} from '../shared/types.ts';
+import { TodoContainedFeaturesChecklist } from './TodoContainedFeaturesChecklist.tsx';
+
+function formatGeometrySourceLabel(
+  geom: GisGeometry | null | undefined,
+  source: TodoGeometrySource | null | undefined
+): string {
+  if (!geom) return '未設定';
+  const typeLabel =
+    geom.type === 'Point' || geom.type === 'MultiPoint'
+      ? 'ポイント'
+      : geom.type === 'Polygon' || geom.type === 'MultiPolygon'
+      ? 'ポリゴン'
+      : 'ライン';
+  const sourceMap: Record<TodoGeometrySource, string> = {
+    prefecture: '都道府県',
+    country: '国',
+    municipality: '市区町村',
+    town: '街区',
+    point: '座標指定',
+    gis_feature: 'GIS地物',
+    custom: 'カスタム',
+  };
+  const srcLabel = source ? sourceMap[source] : '';
+  return srcLabel ? `${srcLabel}（${typeLabel}）` : typeLabel;
+}
 
 interface TodoEditDialogProps {
   open: boolean;
   todo: TodoItem | null;
+  projectId?: string;
+  gisLayers?: readonly GisLayer[];
+  todoFeatureChecks?: readonly TodoFeatureCheck[];
+  activeUserSnapshot?: UserSnapshot | null;
+  onProjectUpdated?: (updated: ProjectDetail) => void;
   areaName?: string;
   areaShortName?: string;
   areaCode?: string;
@@ -23,6 +69,9 @@ interface TodoEditDialogProps {
     subAreaPath: string;
     targetDate: string | null;
     kanbanColumnId: string;
+    geometry?: GisGeometry | null;
+    geometrySource?: TodoGeometrySource | null;
+    subTodos: SubTodoInput[];
   }) => Promise<void> | void;
   onDelete: () => Promise<void> | void;
 }
@@ -30,6 +79,11 @@ interface TodoEditDialogProps {
 export function TodoEditDialog({
   open,
   todo,
+  projectId,
+  gisLayers = [],
+  todoFeatureChecks = [],
+  activeUserSnapshot,
+  onProjectUpdated,
   areaName,
   areaShortName,
   areaCode,
@@ -46,6 +100,18 @@ export function TodoEditDialog({
   const [subAreaPath, setSubAreaPath] = useState('');
   const [targetDate, setTargetDate] = useState('');
   const [kanbanColumnId, setKanbanColumnId] = useState('');
+  const [draftGeometry, setDraftGeometry] = useState<GisGeometry | null | undefined>(
+    undefined
+  );
+  const [draftGeometrySource, setDraftGeometrySource] = useState<
+    TodoGeometrySource | null | undefined
+  >(undefined);
+  const [draftSubTodos, setDraftSubTodos] = useState<
+    Array<{ id: string; title: string; completed: boolean }>
+  >([]);
+  const [newSubTodoTitle, setNewSubTodoTitle] = useState('');
+  const [selectedGisLayerId, setSelectedGisLayerId] = useState('');
+  const [selectedGisFeatureId, setSelectedGisFeatureId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,10 +127,58 @@ export function TodoEditDialog({
       ? todo.kanbanColumnId
       : resolveKanbanColumnId(columns, todo.completed);
     setKanbanColumnId(resolvedColId);
+    setDraftGeometry(undefined);
+    setDraftGeometrySource(undefined);
+    setDraftSubTodos(
+      (todo.subTodos ?? []).map((s) => ({
+        id: s.id,
+        title: s.title,
+        completed: s.completed,
+      }))
+    );
+    setNewSubTodoTitle('');
+    setSelectedGisLayerId('');
+    setSelectedGisFeatureId('');
     setConfirmingDelete(false);
     setError(null);
     setSubmitting(false);
-  }, [open, todo, columns]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, todo?.id]);
+
+  useEffect(() => {
+    if (!open || !todo) return;
+    const colIdSet = new Set(columns.map((c) => c.id));
+    const resolvedColId = colIdSet.has(todo.kanbanColumnId)
+      ? todo.kanbanColumnId
+      : resolveKanbanColumnId(columns, todo.completed);
+    setKanbanColumnId(resolvedColId);
+  }, [open, todo?.id, todo?.kanbanColumnId, todo?.completed, columns]);
+
+  const completedCheckKeys = useMemo(
+    () => buildTodoFeatureCheckSet(todoFeatureChecks),
+    [todoFeatureChecks]
+  );
+
+  const selectableLayers = useMemo(
+    () => gisLayers.filter((l) => l.features.length > 0),
+    [gisLayers]
+  );
+
+  const activePickLayer = useMemo(
+    () =>
+      selectableLayers.find((l) => l.id === selectedGisLayerId) ??
+      selectableLayers[0] ??
+      null,
+    [selectableLayers, selectedGisLayerId]
+  );
+
+  const resolvedPickFeatureId = useMemo(() => {
+    if (!activePickLayer) return '';
+    if (activePickLayer.features.some((f) => f.id === selectedGisFeatureId)) {
+      return selectedGisFeatureId;
+    }
+    return activePickLayer.features[0]?.id ?? '';
+  }, [activePickLayer, selectedGisFeatureId]);
 
   const suggestionList = useMemo(() => {
     const seen = new Set<string>();
@@ -109,6 +223,17 @@ export function TodoEditDialog({
         subAreaPath: normalizeSubAreaPath(subAreaPath, areaName, areaShortName),
         targetDate: targetDate ? targetDate : null,
         kanbanColumnId,
+        ...(draftGeometry !== undefined ? { geometry: draftGeometry } : {}),
+        ...(draftGeometrySource !== undefined
+          ? { geometrySource: draftGeometrySource }
+          : {}),
+        subTodos: draftSubTodos
+          .map((s) => ({
+            id: s.id,
+            title: s.title.trim(),
+            completed: s.completed,
+          }))
+          .filter((s) => s.title.length > 0),
       });
       onClose();
     } catch (err) {
@@ -313,6 +438,301 @@ export function TodoEditDialog({
               placeholder="メモやコメントを入力（任意）"
               className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-50"
             />
+          </div>
+
+          {(() => {
+            const effectiveGeometry =
+              draftGeometry !== undefined ? draftGeometry : todo.geometry ?? null;
+            const effectiveSource =
+              draftGeometry !== undefined
+                ? draftGeometrySource ?? null
+                : todo.geometrySource ?? null;
+            const previewTodoForChecklist = {
+              id: todo.id,
+              geometry: effectiveGeometry,
+              geometryBBox: effectiveGeometry
+                ? computeGeometryBBox(effectiveGeometry)
+                : null,
+            };
+
+            return (
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <MapPin className="h-3.5 w-3.5 text-slate-500" />
+                    <span>ジオメトリ（範囲・位置）</span>
+                    <span className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+                      {formatGeometrySourceLabel(effectiveGeometry, effectiveSource)}
+                    </span>
+                  </div>
+                  {effectiveGeometry && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => {
+                        setDraftGeometry(null);
+                        setDraftGeometrySource(null);
+                      }}
+                      className="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      解除
+                    </button>
+                  )}
+                </div>
+
+                {selectableLayers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Layers className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    <select
+                      value={activePickLayer?.id ?? ''}
+                      onChange={(e) => {
+                        setSelectedGisLayerId(e.target.value);
+                        setSelectedGisFeatureId('');
+                      }}
+                      disabled={submitting}
+                      aria-label="取り込むGISレイヤー"
+                      className="max-w-[140px] rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                    >
+                      {selectableLayers.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={resolvedPickFeatureId}
+                      onChange={(e) => setSelectedGisFeatureId(e.target.value)}
+                      disabled={submitting || !activePickLayer}
+                      aria-label="取り込むGIS地物"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                    >
+                      {activePickLayer?.features.map((f) => {
+                        const label =
+                          getFeatureLabel(f, activePickLayer.labelProperty) ||
+                          getFeatureLabel(f, activePickLayer.todoMatchProperty) ||
+                          String(f.properties?.name ?? '').trim() ||
+                          f.id;
+                        return (
+                          <option key={f.id} value={f.id}>
+                            {label} ({f.geometry.type})
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={submitting || !activePickLayer || !resolvedPickFeatureId}
+                      onClick={() => {
+                        const feat = activePickLayer?.features.find(
+                          (f) => f.id === resolvedPickFeatureId
+                        );
+                        if (!feat) return;
+                        setDraftGeometry(feat.geometry);
+                        setDraftGeometrySource('gis_feature');
+                      }}
+                      className="shrink-0 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-900 disabled:opacity-50"
+                    >
+                      地物を設定
+                    </button>
+                  </div>
+                )}
+
+                <TodoContainedFeaturesChecklist
+                  projectId={projectId}
+                  todo={previewTodoForChecklist}
+                  gisLayers={gisLayers}
+                  completedCheckKeys={completedCheckKeys}
+                  activeUserSnapshot={activeUserSnapshot}
+                  onProjectUpdated={onProjectUpdated}
+                  compact={false}
+                />
+              </div>
+            );
+          })()}
+
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-700">
+                子ToDo（任意チェックリスト）
+              </span>
+              {draftSubTodos.length > 0 && (
+                <span className="text-[11px] font-semibold text-slate-500">
+                  {draftSubTodos.filter((s) => s.completed).length}/{draftSubTodos.length}
+                </span>
+              )}
+            </div>
+
+            {draftSubTodos.length > 0 && (
+              <ul className="space-y-1.5">
+                {draftSubTodos.map((sub, idx) => (
+                  <li
+                    key={sub.id}
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={sub.completed}
+                      onChange={(e) => {
+                        const nextCompleted = e.target.checked;
+                        const nextList = draftSubTodos.map((item) =>
+                          item.id === sub.id
+                            ? { ...item, completed: nextCompleted }
+                            : item
+                        );
+                        setDraftSubTodos(nextList);
+                        const allSubDone = nextList.every((s) => s.completed);
+                        const anySubDone = nextList.some((s) => s.completed);
+                        const doneCol = columns.find((c) => c.isDone);
+                        const nonDoneCols = columns.filter((c) => !c.isDone);
+                        const currentCol = columns.find(
+                          (c) => c.id === kanbanColumnId
+                        );
+                        if (allSubDone && doneCol && !currentCol?.isDone) {
+                          setKanbanColumnId(doneCol.id);
+                        } else if (
+                          !allSubDone &&
+                          currentCol?.isDone &&
+                          nonDoneCols.length > 0
+                        ) {
+                          setKanbanColumnId(
+                            anySubDone && nonDoneCols.length > 1
+                              ? nonDoneCols[1].id
+                              : nonDoneCols[0].id
+                          );
+                        }
+                      }}
+                      className="h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <input
+                      type="text"
+                      value={sub.title}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDraftSubTodos((prev) =>
+                          prev.map((item) =>
+                            item.id === sub.id ? { ...item, title: val } : item
+                          )
+                        );
+                      }}
+                      maxLength={100}
+                      className={`min-w-0 flex-1 bg-transparent text-xs focus:outline-none ${
+                        sub.completed
+                          ? 'text-slate-400 line-through'
+                          : 'text-slate-800'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => {
+                        if (idx === 0) return;
+                        setDraftSubTodos((prev) => {
+                          const next = [...prev];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          return next;
+                        });
+                      }}
+                      title="上へ"
+                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === draftSubTodos.length - 1}
+                      onClick={() => {
+                        if (idx === draftSubTodos.length - 1) return;
+                        setDraftSubTodos((prev) => {
+                          const next = [...prev];
+                          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                          return next;
+                        });
+                      }}
+                      title="下へ"
+                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftSubTodos((prev) =>
+                          prev.filter((item) => item.id !== sub.id)
+                        )
+                      }
+                      title="削除"
+                      className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newSubTodoTitle}
+                onChange={(e) => setNewSubTodoTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const trimmed = newSubTodoTitle.trim();
+                    if (!trimmed) return;
+                    const newItem = {
+                      id: crypto.randomUUID(),
+                      title: trimmed,
+                      completed: false,
+                    };
+                    setDraftSubTodos((prev) => [...prev, newItem]);
+                    setNewSubTodoTitle('');
+                    const currentCol = columns.find((c) => c.id === kanbanColumnId);
+                    const nonDoneCols = columns.filter((c) => !c.isDone);
+                    if (currentCol?.isDone && nonDoneCols.length > 0) {
+                      setKanbanColumnId(
+                        draftSubTodos.some((s) => s.completed) &&
+                          nonDoneCols.length > 1
+                          ? nonDoneCols[1].id
+                          : nonDoneCols[0].id
+                      );
+                    }
+                  }
+                }}
+                placeholder="子ToDoを追加..."
+                maxLength={100}
+                className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={!newSubTodoTitle.trim()}
+                onClick={() => {
+                  const trimmed = newSubTodoTitle.trim();
+                  if (!trimmed) return;
+                  const newItem = {
+                    id: crypto.randomUUID(),
+                    title: trimmed,
+                    completed: false,
+                  };
+                  setDraftSubTodos((prev) => [...prev, newItem]);
+                  setNewSubTodoTitle('');
+                  const currentCol = columns.find((c) => c.id === kanbanColumnId);
+                  const nonDoneCols = columns.filter((c) => !c.isDone);
+                  if (currentCol?.isDone && nonDoneCols.length > 0) {
+                    setKanbanColumnId(
+                      draftSubTodos.some((s) => s.completed) &&
+                        nonDoneCols.length > 1
+                        ? nonDoneCols[1].id
+                        : nonDoneCols[0].id
+                    );
+                  }
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-900 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                追加
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
