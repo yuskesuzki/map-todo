@@ -61,6 +61,63 @@ import { TodoEditDialog } from './TodoEditDialog.tsx';
 import { findTodoGisFeature, type TodoLocationTarget } from './TodoLocationDialog.tsx';
 import { UserBadge } from './UserBadge.tsx';
 
+interface InlineMemoEditorProps {
+  initialValue: string;
+  saving: boolean;
+  onCommit: (nextMemo: string) => Promise<void> | void;
+  onCancel: () => void;
+}
+
+function InlineMemoEditor({
+  initialValue,
+  saving,
+  onCommit,
+  onCancel,
+}: InlineMemoEditorProps) {
+  const [draft, setDraft] = useState(initialValue);
+  const cancelBlurRef = useRef(false);
+
+  return (
+    <div
+      className="mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/80 p-2"
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <textarea
+        rows={3}
+        maxLength={1000}
+        value={draft}
+        autoFocus
+        disabled={saving}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          if (cancelBlurRef.current) {
+            cancelBlurRef.current = false;
+            return;
+          }
+          void onCommit(draft);
+        }}
+        onKeyDown={(e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelBlurRef.current = true;
+            onCancel();
+          }
+        }}
+        placeholder="コメント（メモ）を入力..."
+        className="w-full resize-y rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
+      />
+      <div className="flex items-center justify-between text-[10px] text-slate-400">
+        <span>{saving ? '保存中...' : 'フォーカスを外すと自動保存'}</span>
+        <span>Escでキャンセル</span>
+      </div>
+    </div>
+  );
+}
+
 interface KanbanBoardProps {
   project: ProjectDetail;
   activeUserSnapshot: UserSnapshot | null;
@@ -109,6 +166,8 @@ export function KanbanBoard({
   const [addingSubmitting, setAddingSubmitting] = useState(false);
 
   const [editingItem, setEditingItem] = useState<KanbanCardItem | null>(null);
+  const [editingMemoTodoId, setEditingMemoTodoId] = useState<string | null>(null);
+  const [savingMemoTodoId, setSavingMemoTodoId] = useState<string | null>(null);
 
   const completedCheckKeys = useMemo(
     () => buildTodoFeatureCheckSet(project.todoFeatureChecks),
@@ -770,6 +829,59 @@ export function KanbanBoard({
     onProjectUpdated(updated);
   };
 
+  const handleStartMemoEdit = (item: KanbanCardItem) => {
+    setBoardError(null);
+    setEditingMemoTodoId(item.todo.id);
+  };
+
+  const handleCancelMemoEdit = () => {
+    setEditingMemoTodoId(null);
+  };
+
+  const handleSaveMemoEdit = async (item: KanbanCardItem, nextMemo: string) => {
+    if (savingMemoTodoId) return;
+    const trimmedMemo = nextMemo.trim().slice(0, 1000);
+    const currentMemo = (item.todo.memo ?? '').trim();
+    if (trimmedMemo === currentMemo) {
+      setEditingMemoTodoId(null);
+      return;
+    }
+    const existingRecord = project.records[item.areaCode];
+    if (!existingRecord) return;
+    setSavingMemoTodoId(item.todo.id);
+    setBoardError(null);
+    try {
+      const updated = await saveAreaRecord(project.id, item.areaCode, {
+        updatedAt: existingRecord.updatedAt || getLocalDateTimeInputValue(),
+        memo: existingRecord.memo ?? '',
+        color: existingRecord.color ?? null,
+        isTarget: existingRecord.isTarget ?? false,
+        targetDate: existingRecord.targetDate ?? null,
+        manualCompleted: existingRecord.manualCompleted ?? false,
+        updatedBy: existingRecord.updatedBy ?? activeUserSnapshot,
+        todos: existingRecord.todos.map((t) => ({
+          id: t.id,
+          title: t.title,
+          completed: t.completed,
+          memo: t.id === item.todo.id ? trimmedMemo : t.memo,
+          subAreaPath: t.subAreaPath ?? '',
+          targetDate: t.targetDate ?? null,
+          completedBy: t.completed ? t.completedBy ?? null : null,
+          kanbanColumnId: t.kanbanColumnId,
+          kanbanOrder: t.kanbanOrder,
+        })),
+      });
+      onProjectUpdated(updated);
+      setEditingMemoTodoId(null);
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'コメントの更新に失敗しました'
+      );
+    } finally {
+      setSavingMemoTodoId(null);
+    }
+  };
+
   const handleEditTodoDelete = async () => {
     if (!editingItem) return;
     const existingRecord = project.records[editingItem.areaCode];
@@ -1265,7 +1377,7 @@ export function KanbanBoard({
                           }}
                           data-kanban-card="true"
                           tabIndex={0}
-                          draggable={!moving}
+                          draggable={!moving && editingMemoTodoId !== item.todo.id}
                           onClick={(e) => {
                             if (suppressNextCardClickRef.current) return;
                             const target = e.target as HTMLElement | null;
@@ -1411,11 +1523,23 @@ export function KanbanBoard({
                             {item.todo.title}
                           </p>
 
-                          {item.todo.memo && (
-                            <p className="mt-1.5 flex items-start gap-1 text-xs text-slate-500 line-clamp-2">
-                              <MessageSquare className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
-                              <span>{item.todo.memo}</span>
-                            </p>
+                          {editingMemoTodoId === item.todo.id ? (
+                            <InlineMemoEditor
+                              key={item.todo.id}
+                              initialValue={item.todo.memo ?? ''}
+                              saving={savingMemoTodoId === item.todo.id}
+                              onCommit={(nextMemo) =>
+                                void handleSaveMemoEdit(item, nextMemo)
+                              }
+                              onCancel={handleCancelMemoEdit}
+                            />
+                          ) : (
+                            item.todo.memo && (
+                              <p className="mt-1.5 flex items-start gap-1 text-xs text-slate-500 line-clamp-2">
+                                <MessageSquare className="mt-0.5 h-3 w-3 shrink-0 text-slate-400" />
+                                <span>{item.todo.memo}</span>
+                              </p>
+                            )
                           )}
 
                           <TodoContainedFeaturesChecklist
@@ -1511,6 +1635,27 @@ export function KanbanBoard({
                                   </button>
                                 );
                               })()}
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (editingMemoTodoId === item.todo.id) {
+                                    handleCancelMemoEdit();
+                                  } else {
+                                    handleStartMemoEdit(item);
+                                  }
+                                }}
+                                title="コメントを編集"
+                                aria-label={`${item.todo.title}のコメントを編集`}
+                                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                                  editingMemoTodoId === item.todo.id ||
+                                  Boolean(item.todo.memo?.trim())
+                                    ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                    : 'bg-slate-50 text-slate-400 hover:bg-slate-100 hover:text-slate-700'
+                                }`}
+                              >
+                                <MessageSquare className="h-3 w-3" />
+                              </button>
 
                               <button
                                 type="button"
